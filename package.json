@@ -1,0 +1,47 @@
+{
+  "name": "pimon",
+  "version": "0.1.0",
+  "description": "A lightweight, reactive, plugin-first agent runtime powered by Pi.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/2vg/pimon.git"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./sdk/client.ts",
+    "./sdk": "./sdk/plugin.ts",
+    "./client": "./sdk/client.ts",
+    "./client-node": "./sdk/client-node.ts",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "pimon": "./cli/bin.mjs"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "build": "bun run build:cli",
+    "build:cli": "node scripts/build-cli.mjs",
+    "prepare": "node -e \"require('fs').existsSync('scripts/build-cli.mjs') && import('./scripts/build-cli.mjs')\"",
+    "typecheck": "tsc -p .",
+    "docs:gen": "tsx scripts/gen-docs.ts",
+    "docs:check": "tsx scripts/gen-docs.ts --check",
+    "daemon": "tsx daemon/main.ts",
+    "pimon": "tsx cli/pimon.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

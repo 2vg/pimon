@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    // Node's type stripping and Bun run the sources as-is: no enums, namespaces or parameter properties.
+    "erasableSyntaxOnly": true,
+    "types": ["node"],
+    "lib": ["ES2024", "ESNext.Array"]
+  },
+  "include": ["sdk/**/*.ts", "host/**/*.ts", "daemon/**/*.ts", "events/**/*.ts", "cli/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "examples/**/*.ts"]
+}
