@@ -16,6 +16,7 @@ import {
   createBashToolDefinition,
   DefaultResourceLoader,
   type ExtensionAPI,
+  formatSkillsForPrompt,
   type ExtensionFactory,
   type ModelRuntime,
   SessionManager,
@@ -39,6 +40,8 @@ import {
   type PermissionDecision,
   type PermissionResponse,
   type SendOptions as SdkSendOptions,
+  SYSTEM_PROMPT_BASES,
+  type SystemPromptBase,
   type ThinkingLevel,
   type TimelineEntry,
   type TurnOutcome,
@@ -99,6 +102,7 @@ export interface AgentRecord {
   options: Json | null;
   /** Session settings the creator chose (`CreateAgentInput`), kept across restarts. */
   systemPrompt?: { mode: "replace" | "append"; text: string };
+  systemPromptBase?: SystemPromptBase;
   compaction?: boolean;
   gateReads?: boolean;
   /** Built-in tools this agent does not get (`CreateAgentInput.disabledTools`). */
@@ -127,6 +131,28 @@ interface Waiter {
 export const DEFAULT_MINIMAL_SYSTEM_PROMPT =
   "You are a helpful coding assistant. Use the available tools to inspect files, run commands, and make accurate changes. Be concise and show file paths clearly when working with files.";
 
+function isPromptBase(value: unknown): value is SystemPromptBase {
+  return (SYSTEM_PROMPT_BASES as readonly unknown[]).includes(value);
+}
+
+/**
+ * `<skills>` for a `replace` prompt, which skips Pi's sections: the session's skills, with Pi's own
+ * rule for the tool that reads them (none without `read`/`bash`). Empty when there are none.
+ */
+function replaceModeSkills(options: {
+  selectedTools: string[];
+  hiddenTools: string[];
+  skills: Parameters<typeof formatSkillsForPrompt>[0];
+}): string {
+  const declared = options.selectedTools.filter((name) => !options.hiddenTools.includes(name));
+  const readers = ["read", "bash"] as const;
+  const reader =
+    readers.find((tool) => declared.includes(tool)) ??
+    (readers.some((tool) => options.selectedTools.includes(tool)) ? "indirect" : undefined);
+  const text = reader && options.skills.length > 0 ? formatSkillsForPrompt(options.skills, reader).trim() : "";
+  return text ? `<skills>\n${text}\n</skills>` : "";
+}
+
 export interface PiAgentHostOptions {
   dataDir: string;
   modelRuntime: ModelRuntime;
@@ -135,9 +161,12 @@ export interface PiAgentHostOptions {
   /**
    * Base system prompt for agents without a `replace` prompt. Default: `DEFAULT_MINIMAL_SYSTEM_PROMPT`
    * (omits Pi's verbose `<docs>`/`<tools>` boilerplate while keeping `<skills>`, `<cwd>`, and
-   * plugin `appendSystemPrompt`). Set `"pi"` to restore Pi's stock coding-agent prompt.
+   * plugin `appendSystemPrompt`); also sent (then stripped before the request) for the `none` and
+   * `provider` bases. `"pi"` is the legacy alias for `defaultSystemPromptBase: "pi"`.
    */
   defaultSystemPrompt?: string;
+  /** Prompt base for agents without their own `systemPromptBase`. Default `minimal` (`pi` for `defaultSystemPrompt: "pi"`). */
+  defaultSystemPromptBase?: SystemPromptBase;
   /**
    * Pi settings for every session (e.g. `{ compaction: { enabled: true, ... } }`). Default:
    * compaction off.
@@ -269,6 +298,7 @@ export class PiAgentHost {
   private hooksHeld = false;
   /** Working directory of each open Pi session, keyed by Pi `sessionId`. */
   private readonly sessionCwds = new Map<string, string>();
+  private readonly sessionPromptBases = new Map<string, SystemPromptBase>();
   private readonly timelines = new Map<string, TimelineEntry[]>();
   private readonly eventListeners = new Set<(event: AgentEvent) => void>();
   private readonly hooks = new Map<string, Hook[]>();
@@ -691,6 +721,9 @@ export class PiAgentHost {
     if (patch.skillPaths !== undefined && (!Array.isArray(patch.skillPaths) || patch.skillPaths.some((p) => typeof p !== "string"))) {
       throw new Error("skillPaths must be a list of paths");
     }
+    if (patch.systemPromptBase != null && !isPromptBase(patch.systemPromptBase)) {
+      throw new AgentInputError(`systemPromptBase must be one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
+    }
     if (
       patch.labels !== undefined &&
       (!patch.labels || typeof patch.labels !== "object" || Array.isArray(patch.labels) ||
@@ -733,6 +766,11 @@ export class PiAgentHost {
     if (patch.systemPrompt !== undefined) {
       if (patch.systemPrompt === null) delete record.systemPrompt;
       else record.systemPrompt = { mode: patch.systemPrompt.mode, text: String(patch.systemPrompt.text) };
+      needsReload = true;
+    }
+    if (patch.systemPromptBase !== undefined && (patch.systemPromptBase ?? undefined) !== record.systemPromptBase) {
+      if (patch.systemPromptBase === null) delete record.systemPromptBase;
+      else record.systemPromptBase = patch.systemPromptBase;
       needsReload = true;
     }
     record.updatedAt = now();
@@ -814,6 +852,7 @@ export class PiAgentHost {
     prompt?: string;
     thinkingLevel?: string;
     systemPrompt?: CreateAgentInput["systemPrompt"];
+    systemPromptBase?: SystemPromptBase;
     metadata?: Json;
     labels?: Record<string, string>;
     disabledTools?: string[];
@@ -830,6 +869,7 @@ export class PiAgentHost {
       ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
       ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
       ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
+      ...(input.systemPromptBase !== undefined ? { systemPromptBase: input.systemPromptBase } : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
       ...(input.labels !== undefined ? { labels: input.labels } : {}),
       ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
@@ -853,6 +893,9 @@ export class PiAgentHost {
     const skillPaths = input.skillPaths;
     if (skillPaths !== undefined && (!Array.isArray(skillPaths) || skillPaths.some((p) => typeof p !== "string"))) {
       throw new AgentInputError("skillPaths must be a list of paths");
+    }
+    if (input.systemPromptBase !== undefined && !isPromptBase(input.systemPromptBase)) {
+      throw new AgentInputError(`systemPromptBase must be one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
     }
     const cap = this.options.maxActiveChildren;
     if (parent && cap !== undefined) {
@@ -885,6 +928,7 @@ export class PiAgentHost {
       thinkingOptionId: input.thinkingLevel ?? null,
       options: input.options ? structuredClone(input.options) : null,
       ...(input.systemPrompt ? { systemPrompt: { mode: input.systemPrompt.mode, text: String(input.systemPrompt.text) } } : {}),
+      ...(input.systemPromptBase ? { systemPromptBase: input.systemPromptBase } : {}),
       ...(input.compaction !== undefined ? { compaction: input.compaction } : {}),
       ...(input.gateReads !== undefined ? { gateReads: input.gateReads } : {}),
       ...(disabledTools?.length ? { disabledTools: [...disabledTools] } : {}),
@@ -984,6 +1028,10 @@ export class PiAgentHost {
       tools: [...(this.extraTools.get(record.id) ?? [])],
       extensions: [...(this.extraExtensions.get(record.id) ?? [])],
       skillPaths: [...(record.skillPaths ?? [])],
+      systemPromptBase:
+        record.systemPromptBase ??
+        this.options.defaultSystemPromptBase ??
+        (this.options.defaultSystemPrompt === "pi" ? "pi" : "minimal"),
     };
     let opened = request;
     for (const handler of this.hooks.get("agent.open.before") ?? []) {
@@ -998,6 +1046,11 @@ export class PiAgentHost {
       if (names.has(tool.name)) throw new Error(`Tool ${tool.name} for ${record.id} is defined twice`);
       names.add(tool.name);
     }
+    // Only `undefined` falls back: a hook that sets `null` fails validation instead of silently resetting.
+    const base = opened.systemPromptBase === undefined ? request.systemPromptBase : opened.systemPromptBase;
+    if (!isPromptBase(base)) {
+      throw new Error(`systemPromptBase ${String(base)} for ${record.id} is not one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
+    }
     const waiting = new Map<string, (response: Json) => void>();
     const skillPaths = [...new Set((opened.skillPaths ?? []).filter(Boolean))];
     const extensions = opened.extensions ?? [];
@@ -1005,9 +1058,10 @@ export class PiAgentHost {
     const appended = [...(own?.mode === "append" ? [own.text] : []), ...(opened.appendSystemPrompt ?? [])].filter(
       (part) => part.length > 0,
     );
-    const basePrompt = this.options.defaultSystemPrompt === "pi"
-      ? undefined
-      : (this.options.defaultSystemPrompt ?? DEFAULT_MINIMAL_SYSTEM_PROMPT);
+    // `pi`: no custom prompt, so Pi builds its stock one. Every other base sends a custom prompt, which
+    // drops Pi's `<tools>`/`<rules>`/`<docs>`; `none`/`provider` then strip that preamble per request (bridge).
+    const custom = this.options.defaultSystemPrompt;
+    const basePrompt = base === "pi" ? undefined : custom && custom !== "pi" ? custom : DEFAULT_MINIMAL_SYSTEM_PROMPT;
     const loader = new DefaultResourceLoader({
       cwd: record.cwd,
       agentDir: path.join(this.options.dataDir, "agent"),
@@ -1024,7 +1078,7 @@ export class PiAgentHost {
       noThemes: true,
       noContextFiles: true,
       // Pimon's bridge runs first so its daemon-home guard and permission gate cannot be bypassed.
-      extensionFactories: [(pi: ExtensionAPI) => this.bridge(pi, record, opened, waiting), ...extensions],
+      extensionFactories: [(pi: ExtensionAPI) => this.bridge(pi, record, opened, base, waiting), ...extensions],
     } as ConstructorParameters<typeof DefaultResourceLoader>[0]);
     await loader.reload();
     const sessionDir = path.join(this.options.dataDir, "sessions");
@@ -1072,6 +1126,8 @@ export class PiAgentHost {
     const live: Live = { session, unsubscribe, waiting };
     this.live.set(record.id, live);
     this.sessionCwds.set(session.sessionId, record.cwd);
+    // `replace` owns the whole prompt, so native providers must drop their harness prompt too.
+    this.sessionPromptBases.set(session.sessionId, own?.mode === "replace" ? "none" : base);
     this.save();
     return live;
   }
@@ -1081,6 +1137,7 @@ export class PiAgentHost {
     pi: ExtensionAPI,
     record: AgentRecord,
     opened: { appendSystemPrompt?: string[]; tools: AgentToolDefinition[] },
+    base: SystemPromptBase,
     waiting: Map<string, (response: Json) => void>,
   ): void {
     const pluginTools = new Map(opened.tools.map((tool) => [tool.name, tool]));
@@ -1104,8 +1161,24 @@ export class PiAgentHost {
     }
     const own = record.systemPrompt;
     if (own?.mode === "replace") {
-      const replaced = [own.text, ...(opened.appendSystemPrompt ?? [])].join("\n\n");
-      pi.on("before_agent_start", async () => ({ systemPrompt: replaced }));
+      const replaced = [own.text, ...(opened.appendSystemPrompt ?? []).filter((part) => part.length > 0)];
+      pi.on("before_agent_start", async (event) => {
+        const skills = replaceModeSkills(event.systemPromptOptions);
+        return { systemPrompt: [...replaced, ...(skills ? [skills] : [])].join("\n\n") };
+      });
+    }
+    // `replace` returns its own whole prompt from `before_agent_start`: nothing to strip.
+    if (own?.mode !== "replace" && (base === "none" || base === "provider")) {
+      // Runs on the request-time copy: the transcript keeps the preamble, so section diffs and the
+      // cached prefix stay stable while the model never sees it.
+      pi.on("context_with_system", (event) => {
+        for (const message of event.messages) {
+          if (message.role === "system" && message.sections && "preamble" in message.sections) {
+            delete message.sections.preamble;
+          }
+        }
+        return { messages: event.messages };
+      });
     }
     pi.on("tool_call", async (event, ctx) => {
       const input = (event.input ?? {}) as Json;
@@ -1466,6 +1539,12 @@ export class PiAgentHost {
     return this.sessionCwds.get(sessionId);
   }
 
+  /** Effective `SystemPromptBase` of an open Pi session (by Pi `sessionId`), if known. */
+  promptBaseForSession(sessionId: string | undefined): SystemPromptBase | undefined {
+    if (!sessionId) return undefined;
+    return this.sessionPromptBases.get(sessionId);
+  }
+
   /** Full conversation messages from the live session or persisted Pi session file. */
   messagesOf(id: string): unknown[] {
     const live = this.live.get(id);
@@ -1754,6 +1833,7 @@ export class PiAgentHost {
     if (!live) return;
     this.live.delete(id);
     this.sessionCwds.delete(live.session.sessionId);
+    this.sessionPromptBases.delete(live.session.sessionId);
     const record = this.require(id);
     for (const [requestId, resolve] of live.waiting) {
       const response = { behavior: "deny" as const, message: archived ? "The agent was archived." : "The session closed." };

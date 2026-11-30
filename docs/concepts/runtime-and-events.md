@@ -7,7 +7,7 @@ An agent is a durable record (`host/`) plus a Pi session that is opened only whi
 | Stage | What happens |
 |---|---|
 | **Create** | `POST /agents` or `ctx.agents.create`. The record is saved; `agent.create.after` fires; `prompt` (if any) is sent once the session opens. |
-| **Open** | The Pi session opens on create, on the next send, or after a restart. `agent.open.before` hooks may add tools, system prompt text, extensions and skills (`reason`: `create`, `resume`, `refresh`). |
+| **Open** | The Pi session opens on create, on the next send, or after a restart. `agent.open.before` hooks may add tools, system prompt text, extensions and skills, and change the [system prompt base](../getting-started/configuration.md#system-prompt-base) (`reason`: `create`, `resume`, `refresh`). |
 | **Turn** | A send starts a turn, or with a turn running steers it (default), queues after it, or interrupts it. `maxRunningTurns` caps concurrent turns; a turn waiting on approval frees its slot. |
 | **Idle eviction** | A session unused for `idleCloseMs` (default 30 min) is closed. The record stays; the next send reopens it. |
 | **Archive / delete** | Archive keeps the record (pruned after `archivedRetentionMs` / `maxArchivedAgents`); delete removes it and its session file. Archiving also drops the agent's rules and schedules. |

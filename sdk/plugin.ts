@@ -224,6 +224,23 @@ export const AGENT_MODES: ReadonlyArray<Readonly<{ id: ModeId; label: string }>>
   ].map((mode) => Object.freeze(mode as { id: ModeId; label: string })),
 );
 
+/**
+ * What an agent's system prompt is built on, before `systemPrompt` and `appendSystemPrompt` are added:
+ *  - `minimal`: pimon's short default prompt (or the `defaultSystemPrompt` setting) instead of Pi's stock one.
+ *  - `pi`: Pi's stock coding-agent prompt (tool list, rules, Pi docs).
+ *  - `provider`: the provider harness's own prompt (e.g. a CLI-backed provider's built-in one); no
+ *    pimon/Pi preamble. On plain API providers, which have no harness prompt, this is `none`.
+ *  - `none`: no base prompt; only the addendum, skills, cwd and project context reach the model.
+ */
+export const SYSTEM_PROMPT_BASES = ["minimal", "pi", "provider", "none"] as const;
+export type SystemPromptBase = (typeof SYSTEM_PROMPT_BASES)[number];
+
+/** What pimon adds to a native provider's stream options as `options.pimon` (session-scoped calls only). */
+export interface PimonProviderOptions {
+  /** The calling agent's effective `SystemPromptBase`. */
+  systemPromptBase?: SystemPromptBase;
+}
+
 /** A copy of an agent's record; changing it changes nothing. */
 export interface AgentInfo {
   /** `agent-<n>`; never reused. */
@@ -293,6 +310,8 @@ export interface CreateAgentInput {
   thinkingLevel?: ThinkingLevel | (string & {});
   /** Replaces Pi's system prompt, or is appended to it. Kept across restarts. */
   systemPrompt?: { mode: "replace" | "append"; text: string };
+  /** Base of the system prompt (default: the `defaultSystemPromptBase` setting). Kept across restarts. */
+  systemPromptBase?: SystemPromptBase;
   /** Pi compaction on or off for this agent (overrides settings). */
   compaction?: boolean;
   /** Reads (read/grep/find/ls) also ask permission. Default: on for agents with a parent. */
@@ -327,6 +346,8 @@ export interface UpdateAgentInput {
   disabledTools?: string[];
   skillPaths?: string[];
   systemPrompt?: { mode: "replace" | "append"; text: string } | null;
+  /** `null` goes back to the daemon default. */
+  systemPromptBase?: SystemPromptBase | null;
   /** Merges into the agent's labels; a `null` value deletes the key. */
   labels?: Record<string, string | null>;
 }
@@ -561,6 +582,11 @@ export interface OpenRequest {
   extensions: ExtensionFactory[];
   /** Skill directories loaded into this session (in isolation from global `~/.pi`). */
   skillPaths: string[];
+  /**
+   * The effective prompt base (agent's, else the daemon default); return another to override it.
+   * Always set by the host; left out of a returned request, the host keeps its own value.
+   */
+  systemPromptBase?: SystemPromptBase;
 }
 
 /** A verdict from `agent.permission.decide`. */

@@ -21,12 +21,14 @@ import {
   type ModelInfo,
   type ModelsApi,
   type PeerApi,
+  type PimonProviderOptions,
   type PimonPlugin,
   type PluginContext,
   type PluginHandle,
   type ProviderInfo,
   type RpcApi,
   type RpcContext,
+  type SystemPromptBase,
 } from "../sdk/plugin.ts";
 import { NOOP_PEER_API } from "./peers.ts";
 import { NAME, resolvePluginFile } from "./plugin-resolve.ts";
@@ -207,9 +209,38 @@ export function withSessionCwd<T extends Record<string, unknown>>(
   return out as T;
 }
 
+/**
+ * Wraps a native Pi provider's `stream` / `streamSimple` so a session-scoped call (one with
+ * `options.sessionId` of an open session) gets `options.pimon.systemPromptBase` (`PimonProviderOptions`).
+ * Calls without a known session pass through untouched. Synchronous, so `withSessionCwd`'s scope holds.
+ */
+export function withSessionPromptBase<T extends Record<string, unknown>>(
+  provider: T,
+  resolveBase: (sessionId: string | undefined) => SystemPromptBase | undefined,
+): T {
+  const wrap = (fn: StreamFnLike): StreamFnLike =>
+    function wrappedStream(model, context, options) {
+      const sessionId = typeof options?.sessionId === "string" ? options.sessionId : undefined;
+      const systemPromptBase = resolveBase(sessionId);
+      if (!systemPromptBase) return fn.call(provider, model, context, options);
+      const prev = options?.pimon && typeof options.pimon === "object" ? (options.pimon as PimonProviderOptions) : undefined;
+      const pimon = { ...prev, systemPromptBase };
+      return fn.call(provider, model, context, { ...options, pimon });
+    };
+
+  const out = Object.create(
+    Object.getPrototypeOf(provider),
+    Object.getOwnPropertyDescriptors(provider),
+  ) as Record<string, unknown>;
+  if (typeof provider.stream === "function") out.stream = wrap(provider.stream as StreamFnLike);
+  if (typeof provider.streamSimple === "function") out.streamSimple = wrap(provider.streamSimple as StreamFnLike);
+  return out as T;
+}
+
 function createModelsApi(
   modelRuntime: ModelRuntime,
   resolveSessionCwd: (sessionId: string | undefined) => string | undefined,
+  resolveSessionPromptBase: (sessionId: string | undefined) => SystemPromptBase | undefined,
   track: (dispose: () => unknown) => () => void,
 ): ModelsApi {
   return {
@@ -236,7 +267,10 @@ function createModelsApi(
     registerNativeProvider(provider) {
       const id = (provider as { id?: unknown } | null)?.id;
       if (typeof id !== "string" || !id) throw new Error("Provider must have a non-empty string id");
-      const wrapped = withSessionCwd(provider as Record<string, unknown>, resolveSessionCwd);
+      const wrapped = withSessionPromptBase(
+        withSessionCwd(provider as Record<string, unknown>, resolveSessionCwd),
+        resolveSessionPromptBase,
+      );
       modelRuntime.registerNativeProvider(wrapped as never);
       return track(() => modelRuntime.unregisterProvider(id));
     },
@@ -372,7 +406,12 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
     };
     const ctx: PluginContext = {
       agents: { ...agents, subscribe: (listener) => track(agents.subscribe(listener)) },
-      models: createModelsApi(host.modelRuntime, (sessionId) => host.cwdForSession(sessionId), track),
+      models: createModelsApi(
+        host.modelRuntime,
+        (sessionId) => host.cwdForSession(sessionId),
+        (sessionId) => host.promptBaseForSession(sessionId),
+        track,
+      ),
       hooks: { on: (name, handler) => track(host.addHook(name, handler as (payload: unknown) => unknown)) },
       rpc: { handle: (name, handler) => track(rpc.handle(name, handler)), call: rpc.call },
       events: {

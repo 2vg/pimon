@@ -3,6 +3,7 @@
 // where they load (plugin-loader.ts, peers.ts).
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
+import { SYSTEM_PROMPT_BASES } from "../sdk/plugin.ts";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const ThinkingLevelSchema = z.enum(THINKING_LEVELS);
@@ -46,8 +47,10 @@ export const SettingsSchema = z
     webhookHost: z.string().optional(),
     /** Default thinking level for agents; `PIMON_THINKING` overrides. */
     thinkingLevel: ThinkingLevelSchema.optional(),
-    /** System prompt for agents created without one. */
+    /** Text of the `minimal` prompt base (default: pimon's short prompt). `"pi"`: legacy alias for `defaultSystemPromptBase: "pi"`. */
     defaultSystemPrompt: z.string().optional(),
+    /** Prompt base for agents that don't set `systemPromptBase`. Default `minimal`. */
+    defaultSystemPromptBase: z.enum(SYSTEM_PROMPT_BASES).optional(),
     /** Pi settings for every agent, e.g. `{ "compaction": { "enabled": true } }`. */
     pi: record.optional(),
     /** Per-agent overrides chosen by model and metadata. */

@@ -5,12 +5,22 @@
 // - OpenRequest / CreateAgentInput Pi ExtensionFactory & skillPaths injection (plus security ordering)
 // - Synchronous agent.permission.decide hook (allow, deny, ask, precedence, $PIMON_HOME guard)
 // - Plugin tools through agent.permission.decide (deny, ask, no handler, plan mode)
+// - systemPromptBase (minimal / pi / provider / none), precedence, update, replace-mode skills
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxText, fauxThinking } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
-import { type AgentEvent, defineAgentTool, type ExtensionFactory, type PimonPlugin, z } from "../../sdk/plugin.ts";
+import { DEFAULT_MINIMAL_SYSTEM_PROMPT, type PiAgentHost } from "../../host/pi-agent-host.ts";
+import {
+  type AgentEvent,
+  defineAgentTool,
+  type ExtensionFactory,
+  type PimonPlugin,
+  SYSTEM_PROMPT_BASES,
+  type SystemPromptBase,
+  z,
+} from "../../sdk/plugin.ts";
 import { call, createHarness, say, type View } from "../support/core-harness.ts";
 
 const harnesses: Array<Awaited<ReturnType<typeof createHarness>>> = [];
@@ -738,5 +748,185 @@ describe("plugin tools and agent.permission.decide", { timeout: 20_000 }, () => 
     await h.host.settle();
     expect(seen).toHaveLength(1);
     expect(ran).toEqual(["q"]);
+  });
+});
+
+describe("systemPromptBase", { timeout: 20_000 }, () => {
+  const MINIMAL_TEXT = DEFAULT_MINIMAL_SYSTEM_PROMPT.slice(0, 40);
+  const PI_TEXT = "running inside pi";
+
+  function skillRoot(): string {
+    const root = tmp();
+    mkdirSync(path.join(root, "base-skill"), { recursive: true });
+    writeFileSync(
+      path.join(root, "base-skill", "SKILL.md"),
+      `---\nname: base-skill\ndescription: Skill for prompt base tests\n---\n\nBe brief.\n`,
+    );
+    return root;
+  }
+
+  /** A plugin that appends `PLUGIN_ADDENDUM`, records each `request.systemPromptBase` and may override it. */
+  async function setup(hostOptions: Partial<ConstructorParameters<typeof PiAgentHost>[0]> = {}, root?: string) {
+    const h = await createHarness({ brains: { pb: () => say("ok") }, hostOptions, ...(root ? { root } : {}) });
+    harnesses.push(h);
+    const seen: Array<SystemPromptBase | undefined> = [];
+    const state: { override?: unknown } = {};
+    await h.pluginRuntime.start({
+      name: "prompt-base-probe",
+      apiVersion: 1,
+      start(ctx) {
+        ctx.hooks.on("agent.open.before", ({ request }) => {
+          seen.push(request.systemPromptBase);
+          return {
+            ...request,
+            appendSystemPrompt: [...request.appendSystemPrompt, "PLUGIN_ADDENDUM"],
+            ...(state.override !== undefined ? { systemPromptBase: state.override as SystemPromptBase } : {}),
+          };
+        });
+        return {};
+      },
+    });
+    const turn = async (id: string, text = "hi") => {
+      await h.agents.send(id, text);
+      await h.host.settle();
+      return h.viewsOf("pb").at(-1)!.systemPrompt;
+    };
+    return { h, seen, state, turn };
+  }
+
+  it.each(SYSTEM_PROMPT_BASES)("%s: keeps addendum, skills and cwd; base text as chosen", async (base) => {
+    const { h, seen, turn } = await setup();
+    const agent = await h.agents.create({
+      cwd: h.repo,
+      model: "faux/pb",
+      modeId: "full",
+      systemPromptBase: base,
+      systemPrompt: { mode: "append", text: "AGENT_APPEND" },
+      skillPaths: [skillRoot()],
+    });
+    const prompt = await turn(agent.id);
+    expect(seen).toEqual([base]);
+    // What the provider received.
+    for (const part of ["PLUGIN_ADDENDUM", "AGENT_APPEND", "base-skill", "<cwd>"]) expect(prompt).toContain(part);
+    expect(prompt.includes(MINIMAL_TEXT)).toBe(base === "minimal");
+    expect(prompt.includes(PI_TEXT)).toBe(base === "pi");
+    expect(prompt.includes("Pi documentation")).toBe(base === "pi");
+    // The transcript keeps its preamble: only the request copy is stripped.
+    const head = (h.agents.messages(agent.id) as Array<{ role?: string; sections?: Record<string, string> }>).find(
+      (m) => m.role === "system",
+    )!;
+    expect(head.sections?.preamble).toBeTruthy();
+    expect(h.agents.get(agent.id)).not.toHaveProperty("systemPromptBase");
+  });
+
+  it("uses defaultSystemPrompt as the minimal text and still strips it for none", async () => {
+    const { h, turn } = await setup({ defaultSystemPrompt: "CUSTOM_MINIMAL_TEXT" });
+    const minimal = await h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full" });
+    expect(await turn(minimal.id)).toContain("CUSTOM_MINIMAL_TEXT");
+    const none = await h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full", systemPromptBase: "none" });
+    const prompt = await turn(none.id);
+    expect(prompt).not.toContain("CUSTOM_MINIMAL_TEXT");
+    expect(prompt).not.toContain(PI_TEXT);
+    expect(prompt).toContain("PLUGIN_ADDENDUM");
+  });
+
+  it("resolves OpenRequest over the agent over the setting over the default", async () => {
+    const plain = await setup();
+    const a = await plain.h.agents.create({ cwd: plain.h.repo, model: "faux/pb", modeId: "full" });
+    await plain.turn(a.id);
+    expect(plain.seen).toEqual(["minimal"]);
+
+    const legacy = await setup({ defaultSystemPrompt: "pi" });
+    const b = await legacy.h.agents.create({ cwd: legacy.h.repo, model: "faux/pb", modeId: "full" });
+    expect(await legacy.turn(b.id)).toContain(PI_TEXT);
+    expect(legacy.seen).toEqual(["pi"]);
+
+    const { h, seen, state, turn } = await setup({ defaultSystemPromptBase: "none", defaultSystemPrompt: "pi" });
+    const fromSetting = await h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full" });
+    expect(await turn(fromSetting.id)).not.toContain(PI_TEXT);
+    const fromAgent = await h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full", systemPromptBase: "pi" });
+    expect(await turn(fromAgent.id)).toContain(PI_TEXT);
+    state.override = "minimal";
+    const fromHook = await h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full", systemPromptBase: "pi" });
+    const prompt = await turn(fromHook.id);
+    expect(prompt).toContain(MINIMAL_TEXT);
+    expect(prompt).not.toContain(PI_TEXT);
+    expect(seen).toEqual(["none", "pi", "pi"]);
+  });
+
+  it("update() sets, keeps and clears (null) the agent's base", async () => {
+    const { h, seen, turn } = await setup({ defaultSystemPromptBase: "pi" });
+    const agent = await h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full", systemPromptBase: "none" });
+    expect(await turn(agent.id)).not.toContain(PI_TEXT);
+
+    await h.agents.update(agent.id, { systemPromptBase: "minimal" });
+    expect(await turn(agent.id)).toContain(MINIMAL_TEXT);
+    // The same value does not reload.
+    await h.agents.update(agent.id, { systemPromptBase: "minimal" });
+    await turn(agent.id);
+    expect(seen).toEqual(["none", "minimal"]);
+
+    await h.agents.update(agent.id, { systemPromptBase: null });
+    expect(await turn(agent.id)).toContain(PI_TEXT);
+    expect(seen).toEqual(["none", "minimal", "pi"]);
+
+    await expect(h.agents.update(agent.id, { systemPromptBase: "bogus" as never })).rejects.toThrow(
+      "systemPromptBase must be one of",
+    );
+  });
+
+  it("keeps the agent's base across a daemon restart", async () => {
+    const first = await setup();
+    const agent = await first.h.agents.create({ cwd: first.h.repo, model: "faux/pb", modeId: "full", systemPromptBase: "none" });
+    await first.h.stop();
+    harnesses.splice(harnesses.indexOf(first.h), 1);
+    const second = await setup({}, first.h.root);
+    expect(await second.turn(agent.id)).not.toContain(MINIMAL_TEXT);
+    expect(second.seen).toEqual(["none"]);
+  });
+
+  it("rejects an invalid base on create and from a hook", async () => {
+    const { h, state } = await setup();
+    await expect(h.agents.create({ cwd: h.repo, model: "faux/pb", systemPromptBase: "bogus" as never })).rejects.toThrow(
+      "systemPromptBase must be one of",
+    );
+    state.override = "bogus";
+    // create opens the session at once, so the hook's value fails it there.
+    await expect(h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full" })).rejects.toThrow(
+      "systemPromptBase bogus",
+    );
+    // An explicit `null` fails too instead of falling back to the request's base.
+    state.override = null;
+    await expect(h.agents.create({ cwd: h.repo, model: "faux/pb", modeId: "full" })).rejects.toThrow(
+      "systemPromptBase null",
+    );
+  });
+
+  it("replace mode keeps the session's skills", async () => {
+    const { h, turn } = await setup();
+    const agent = await h.agents.create({
+      cwd: h.repo,
+      model: "faux/pb",
+      modeId: "full",
+      systemPrompt: { mode: "replace", text: "REPLACED_PROMPT" },
+      skillPaths: [skillRoot()],
+    });
+    const prompt = await turn(agent.id);
+    expect(prompt.startsWith("REPLACED_PROMPT\n\nPLUGIN_ADDENDUM\n\n<skills>")).toBe(true);
+    expect(prompt).toContain("base-skill");
+    expect(prompt).not.toContain(MINIMAL_TEXT);
+  });
+
+  it("replace mode omits <skills> when no tool can read them", async () => {
+    const { h, turn } = await setup();
+    const agent = await h.agents.create({
+      cwd: h.repo,
+      model: "faux/pb",
+      modeId: "full",
+      systemPrompt: { mode: "replace", text: "REPLACED_PROMPT" },
+      skillPaths: [skillRoot()],
+      disabledTools: ["read", "bash"],
+    });
+    expect(await turn(agent.id)).toBe("REPLACED_PROMPT\n\nPLUGIN_ADDENDUM");
   });
 });

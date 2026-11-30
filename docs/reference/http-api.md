@@ -35,9 +35,9 @@ Errors are `{"error": "<message>"}`.
 | Method & path | Body / query | Description |
 |---|---|---|
 | `GET /agents` | `?all=1` | Agents, most recently updated first; `all=1` includes archived. |
-| `POST /agents` | `CreateAgentInput` | Create. `model` is required; also `cwd`, `workspaceId`, `parentId`, `title`, `background`, `prompt`, `metadata`, `labels`, `modeId`, `thinkingLevel`, `systemPrompt`, `compaction`, `gateReads`, `disabledTools`, `skillPaths`, `options`. |
+| `POST /agents` | `CreateAgentInput` | Create. `model` is required; also `cwd`, `workspaceId`, `parentId`, `title`, `background`, `prompt`, `metadata`, `labels`, `modeId`, `thinkingLevel`, `systemPrompt`, `systemPromptBase`, `compaction`, `gateReads`, `disabledTools`, `skillPaths`, `options`. |
 | `GET /agents/<id>` | | Info plus `session` and `timeline`. |
-| `PATCH /agents/<id>` | `UpdateAgentInput` | Change model, mode, thinking level, cwd, title, labels, etc. |
+| `PATCH /agents/<id>` | `UpdateAgentInput` | Change model, mode, thinking level, cwd, title, labels, `systemPromptBase` (`null`: back to the daemon default), etc. |
 | `DELETE /agents/<id>` | | Delete for good. Idempotent: `{"deleted": false}` if already gone. |
 | `GET /agents/<id>/timeline` | | Entries of the latest turn. |
 | `GET /agents/<id>/messages` | | Full conversation messages. |

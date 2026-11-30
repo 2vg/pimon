@@ -293,19 +293,19 @@ describe("daemon plugins", { timeout: 40_000 }, () => {
     expect(modelsBody.some((m) => m.provider === "faux" && m.id === "worker" && m.ref === "faux/worker")).toBe(true);
 
     // POST /agents answers the whole AgentInfo (not just the id); `tools`/`extensions` cannot come over HTTP.
-    const createdRes = await call("POST", "/agents", { cwd: dir, model: "faux/lead", title: "old", labels: { team: "a" }, tools: [{ name: "x" }] });
+    const createdRes = await call("POST", "/agents", { cwd: dir, model: "faux/lead", title: "old", labels: { team: "a" }, systemPromptBase: "none", tools: [{ name: "x" }] });
     expect(createdRes.status).toBe(200);
     const created = (await createdRes.json()) as Record<string, unknown>;
     expect(created).toMatchObject({ id: expect.stringMatching(/^agent-/), model: "faux/lead", title: "old", labels: { team: "a" }, parentId: null, currentModeId: "default" });
     // AgentInfo, not the host's internal record.
-    for (const key of ["outbox", "thinkingOptionId", "systemPrompt", "disabledTools"]) expect(created).not.toHaveProperty(key);
+    for (const key of ["outbox", "thinkingOptionId", "systemPrompt", "systemPromptBase", "disabledTools"]) expect(created).not.toHaveProperty(key);
 
     const list = (await (await call("GET", "/agents")).json()) as Array<Record<string, unknown>>;
     expect(list).toEqual([created]);
     const detail = (await (await call("GET", `/agents/${created.id}`)).json()) as Record<string, unknown>;
     expect(detail).toMatchObject({ ...created, session: { open: true }, timeline: [] });
 
-    const patchedRes = await call("PATCH", `/agents/${created.id}`, { model: "faux/worker", thinkingLevel: "max", title: "new", modeId: "full" });
+    const patchedRes = await call("PATCH", `/agents/${created.id}`, { model: "faux/worker", thinkingLevel: "max", title: "new", modeId: "full", systemPromptBase: null });
     expect(patchedRes.status).toBe(200);
     expect(await patchedRes.json()).toMatchObject({
       id: created.id,
@@ -314,6 +314,8 @@ describe("daemon plugins", { timeout: 40_000 }, () => {
       title: "new",
       currentModeId: "full",
     });
+    expect((await call("PATCH", `/agents/${created.id}`, { systemPromptBase: "bogus" })).status).toBe(400);
+    expect((await call("POST", "/agents", { cwd: dir, model: "faux/lead", systemPromptBase: "bogus" })).status).toBe(400);
   });
 
   it("answers bad requests with 400 and missing resources with 404", async () => {

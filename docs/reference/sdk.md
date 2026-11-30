@@ -232,6 +232,28 @@ Permission modes every agent has: `default` asks before edits and commands.
 const AGENT_MODES: ReadonlyArray<Readonly<{ id: ModeId; label: string; }>>
 ```
 
+#### `SYSTEM_PROMPT_BASES`
+
+What an agent's system prompt is built on, before `systemPrompt` and `appendSystemPrompt` are added: - `minimal`: pimon's short default prompt (or the `defaultSystemPrompt` setting) instead of Pi's stock one. - `pi`: Pi's stock coding-agent prompt (tool list, rules, Pi docs). - `provider`: the provider harness's own prompt (e.g. a CLI-backed provider's built-in one); no pimon/Pi preamble. On plain API providers, which have no harness prompt, this is `none`. - `none`: no base prompt; only the addendum, skills, cwd and project context reach the model.
+
+```ts
+const SYSTEM_PROMPT_BASES = ["minimal", "pi", "provider", "none"] as const
+```
+
+#### `SystemPromptBase`
+
+```ts
+type SystemPromptBase = (typeof SYSTEM_PROMPT_BASES)[number];
+```
+
+#### `PimonProviderOptions`
+
+What pimon adds to a native provider's stream options as `options.pimon` (session-scoped calls only).
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `systemPromptBase?` | `SystemPromptBase` | The calling agent's effective `SystemPromptBase`. |
+
 #### `AgentInfo`
 
 A copy of an agent's record; changing it changes nothing.
@@ -285,6 +307,7 @@ What `AgentApi.create` takes.
 | `modeId?` | `ModeId \| (string & {})` | Permission mode; default `default`. |
 | `thinkingLevel?` | `ThinkingLevel \| (string & {})` | A Pi thinking level; other values are kept (in `info.thinkingLevel`) but not applied. |
 | `systemPrompt?` | `{ mode: "replace" \| "append"; text: string; }` | Replaces Pi's system prompt, or is appended to it. Kept across restarts. |
+| `systemPromptBase?` | `SystemPromptBase` | Base of the system prompt (default: the `defaultSystemPromptBase` setting). Kept across restarts. |
 | `compaction?` | `boolean` | Pi compaction on or off for this agent (overrides settings). |
 | `gateReads?` | `boolean` | Reads (read/grep/find/ls) also ask permission. Default: on for agents with a parent. |
 | `disabledTools?` | `string[]` | Built-in tools (`bash`, `write`, ...) this agent does not get. Kept across restarts. |
@@ -309,6 +332,7 @@ What `AgentApi.update` takes; absent keys stay as they are, `null` clears.
 | `disabledTools?` | `string[]` |  |
 | `skillPaths?` | `string[]` |  |
 | `systemPrompt?` | `{ mode: "replace" \| "append"; text: string; } \| null` |  |
+| `systemPromptBase?` | `SystemPromptBase \| null` | `null` goes back to the daemon default. |
 | `labels?` | `Record<string, string \| null>` | Merges into the agent's labels; a `null` value deletes the key. |
 
 #### `ImageAttachment`
@@ -544,6 +568,7 @@ What `agent.open.before` sees and may return a changed copy of.
 | `tools` | `AgentToolDefinition[]` | Tools of this session; append yours. |
 | `extensions` | `ExtensionFactory[]` | Pi extension factories attached after pimon's built-in guard/permission extension. |
 | `skillPaths` | `string[]` | Skill directories loaded into this session (in isolation from global `~/.pi`). |
+| `systemPromptBase?` | `SystemPromptBase` | The effective prompt base (agent's, else the daemon default); return another to override it. Always set by the host; left out of a returned request, the host keeps its own value. |
 
 #### `PermissionDecision`
 

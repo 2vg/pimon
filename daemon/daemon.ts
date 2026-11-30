@@ -30,7 +30,7 @@ import { z } from "zod";
 import { AgentInputError, createAgentApi, deepMerge, PiAgentHost } from "../host/pi-agent-host.ts";
 import { type Brain, registerScripted } from "../host/scripted-models.ts";
 import { DEFAULT_PORT, defaultPimonHome, isLoopbackHost, parsePort, PimonClientError } from "../sdk/client-node.ts";
-import { PLUGIN_API_VERSION, PLUGIN_SDK_VERSION } from "../sdk/plugin.ts";
+import { PLUGIN_API_VERSION, PLUGIN_SDK_VERSION, SYSTEM_PROMPT_BASES } from "../sdk/plugin.ts";
 import { acquireLock } from "./lock.ts";
 import { PeerManager } from "./peers.ts";
 import { createPluginRuntime, PluginManager } from "./plugin-loader.ts";
@@ -241,6 +241,7 @@ function profilesOf(agent: { model: string | null; metadata: Record<string, unkn
 const host = new PiAgentHost({
   ...(settings.pi ? { settings: settings.pi } : {}),
   ...(typeof settings.defaultSystemPrompt === "string" ? { defaultSystemPrompt: settings.defaultSystemPrompt } : {}),
+  ...(settings.defaultSystemPromptBase ? { defaultSystemPromptBase: settings.defaultSystemPromptBase } : {}),
   settingsFor: (agent) => profilesOf(agent).reduce<Record<string, unknown>>((merged, p) => deepMerge(merged, p.pi ?? {}), {}),
   // The last matching profile that says so decides; none: the host's default (gated for delegated agents).
   gateReadsFor: (agent) => profilesOf(agent).reduce<boolean | undefined>((gate, p) => p.gateReads ?? gate, undefined),
@@ -416,6 +417,7 @@ const CreateAgentBody = z.object({
   modeId: z.string().min(1).optional(),
   thinkingLevel: z.string().min(1).optional(),
   systemPrompt: z.object({ mode: z.enum(["replace", "append"]), text: z.string() }).optional(),
+  systemPromptBase: z.enum(SYSTEM_PROMPT_BASES).optional(),
   compaction: z.boolean().optional(),
   gateReads: z.boolean().optional(),
   disabledTools: z.array(z.string()).optional(),
@@ -423,6 +425,8 @@ const CreateAgentBody = z.object({
   options: JsonObject.optional(),
   // `tools` / `extensions` are functions and cannot arrive over HTTP: unknown keys are dropped.
 });
+// Only the fields checked here; the host validates the rest (`passthrough` keeps them).
+const UpdateAgentBody = z.object({ systemPromptBase: z.enum(SYSTEM_PROMPT_BASES).nullable().optional() }).passthrough();
 const SendBody = z.object({
   text: z.string().min(1, "text must be a non-empty string"),
   behavior: z.enum(["steer", "queue", "interrupt"]).optional(),
@@ -689,7 +693,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
           return agent ? send(res, 200, agent) : send(res, 404, { error: "no such agent" });
         }
         if (parts[3] && !parts[4] && method === "PATCH") {
-          return send(res, 200, await client.agents.update(parts[3], await bodyOf(req, JsonObject)));
+          return send(res, 200, await client.agents.update(parts[3], await bodyOf(req, UpdateAgentBody)));
         }
         if (parts[3] && !parts[4] && method === "DELETE") {
           return send(res, 200, await client.agents.delete(parts[3]));
@@ -760,7 +764,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
       }
       if (parts[2] === "timeline" && !parts[3] && method === "GET") return send(res, 200, host.timeline(id));
       if (parts[2] === "messages" && !parts[3] && method === "GET") return send(res, 200, host.messagesOf(id));
-      if (!parts[2] && method === "PATCH") return send(res, 200, await host.updateAgent(id, await bodyOf(req, JsonObject)));
+      if (!parts[2] && method === "PATCH") return send(res, 200, await host.updateAgent(id, await bodyOf(req, UpdateAgentBody)));
       if (parts[2] && method === "POST") {
         if (parts[2] === "send" && !parts[3]) {
           const input = await bodyOf(req, SendBody);
