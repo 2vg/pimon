@@ -28,7 +28,7 @@ Status values: `initializing`, `running`, `idle`, `closed`.
 | `plan` | Read-only. |
 | `full` | No prompts. |
 
-`gateReads: true` makes reads ask too (default for agents with a parent). Plugins refine decisions with the `agent.permission.decide` hook: `deny` wins, `ask` beats `allow`. Unanswered requests can time out (`permissionTimeoutMs`). The `$PIMON_HOME` guard for file tools runs first and cannot be overridden.
+`gateReads: true` makes reads ask too (default for agents with a parent). Plugins refine decisions with the `agent.permission.decide` hook: `deny` wins, `ask` beats `allow`. Plugin tools reach the same hook with `defaultDecision: "allow"` in every mode and `request.metadata.source === "plugin"`; with no hook they run unprompted. Unanswered requests can time out (`permissionTimeoutMs`). The `$PIMON_HOME` guard for file tools runs first and cannot be overridden.
 
 ## Event bus
 

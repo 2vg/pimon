@@ -481,7 +481,7 @@ Passed to a tool's `execute`.
 
 #### `AgentToolDefinition`
 
-A custom agent tool; build it with `defineAgentTool`. Plugin tools skip the permission gate: check the caller yourself.
+A custom agent tool; build it with `defineAgentTool`. Plugin tools skip the daemon-home guard and the mode's default (they are allowed in every mode, plan too), but each call goes through `agent.permission.decide` with `defaultDecision: "allow"` and `request.metadata.source === "plugin"`, so a hook can deny or ask. Still check the caller yourself.
 
 | Member | Type | Description |
 | --- | --- | --- |
@@ -865,7 +865,7 @@ Defined in `host/tool-requests.ts`.
 | `input` | `Json` | The tool's arguments, normalized (e.g. `{ command }`, `{ file_path }`). |
 | `detail` | `Json` | A typed summary for UIs: `{ type: "shell" \| "read" \| "edit" \| ..., ... }`. |
 | `actions` | `Array<{ id: string; label: string; behavior: "allow" \| "deny"; }>` | Extra answer buttons; empty for plain allow/deny. |
-| `metadata?` | `Json` |  |
+| `metadata?` | `Json` | `source: "plugin"` on a plugin tool's call (`detail.type` is then `"unknown"`). |
 
 ## `pimon/client`
 

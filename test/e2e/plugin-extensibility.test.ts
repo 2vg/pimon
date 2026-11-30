@@ -4,12 +4,13 @@
 // - PluginContext.models (list, available, providers, registerProvider + cleanup, setApiKey)
 // - OpenRequest / CreateAgentInput Pi ExtensionFactory & skillPaths injection (plus security ordering)
 // - Synchronous agent.permission.decide hook (allow, deny, ask, precedence, $PIMON_HOME guard)
+// - Plugin tools through agent.permission.decide (deny, ask, no handler, plan mode)
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxText, fauxThinking } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentEvent, ExtensionFactory, PimonPlugin } from "../../sdk/plugin.ts";
+import { type AgentEvent, defineAgentTool, type ExtensionFactory, type PimonPlugin, z } from "../../sdk/plugin.ts";
 import { call, createHarness, say, type View } from "../support/core-harness.ts";
 
 const harnesses: Array<Awaited<ReturnType<typeof createHarness>>> = [];
@@ -601,5 +602,141 @@ describe("agent.permission.decide hook", { timeout: 20_000 }, () => {
     const views = h.viewsOf("cache");
     expect(views[0]!.systemPrompt).toContain("PLUGIN_APPEND_V1");
     expect(views[1]!.systemPrompt).toContain("PLUGIN_APPEND_V2");
+  });
+});
+
+describe("plugin tools and agent.permission.decide", { timeout: 20_000 }, () => {
+  const brain = (view: View) => {
+    if (view.last.role === "user") return call("probe_tool", { note: view.last.text });
+    return say(`result:${view.last.isError ? view.last.text : "ok"}`);
+  };
+  async function setup(decide?: (request: { name: string; title: string; metadata?: unknown; detail: unknown }, defaultDecision: string) => unknown) {
+    const h = await createHarness({ brains: { probe: brain } });
+    harnesses.push(h);
+    const ran: string[] = [];
+    const seen: Array<{ name: string; title: string; metadata?: unknown; detail: unknown; defaultDecision: string }> = [];
+    if (decide) {
+      await h.pluginRuntime.start({
+        name: "plugin-tool-decider",
+        apiVersion: 1,
+        start(ctx) {
+          ctx.hooks.on("agent.permission.decide", ({ request, defaultDecision }) => {
+            seen.push({ name: request.name, title: request.title, metadata: request.metadata, detail: request.detail, defaultDecision });
+            return decide(request, defaultDecision) as never;
+          });
+          return {};
+        },
+      });
+    }
+    const tool = defineAgentTool({
+      name: "probe_tool",
+      title: "Probe tool",
+      description: "test tool",
+      input: z.object({ note: z.string() }),
+      execute: ({ note }) => {
+        ran.push(note);
+        return { text: `ran:${note}` };
+      },
+    });
+    const create = (modeId: string) => h.agents.create({ cwd: h.repo, model: "faux/probe", modeId, tools: [tool] });
+    return { h, ran, seen, create };
+  }
+  const lastResult = (h: Awaited<ReturnType<typeof createHarness>>) => h.viewsOf("probe").at(-1)!.last;
+
+  it("blocks a plugin tool when decide denies, with the request marked as a plugin tool", async () => {
+    const { h, ran, seen, create } = await setup((request) =>
+      (request.metadata as { source?: string } | undefined)?.source === "plugin" ? { decision: "deny", message: "no plugin tools" } : undefined,
+    );
+    const agent = await create("full");
+    await h.agents.send(agent.id, "a");
+    await h.host.settle();
+    expect(ran).toEqual([]);
+    expect(lastResult(h)).toMatchObject({ role: "toolResult", isError: true, text: "no plugin tools" });
+    expect(seen).toEqual([
+      { name: "probe_tool", title: "Probe tool", metadata: { source: "plugin" }, detail: { type: "unknown" }, defaultDecision: "allow" },
+    ]);
+  });
+
+  it("puts a plugin tool to the person when decide asks: allow runs it, deny blocks it", async () => {
+    const { h, ran, create } = await setup(() => ({ decision: "ask" }));
+    const requested: string[] = [];
+    const before: string[] = [];
+    const after: string[] = [];
+    const off = h.agents.subscribe((e) => {
+      if (e.type === "permission.requested") requested.push(e.request.id);
+    });
+    await h.pluginRuntime.start({
+      name: "permission-watcher",
+      apiVersion: 1,
+      start(ctx) {
+        ctx.hooks.on("agent.permission.before", ({ request }) => void before.push(request.id));
+        ctx.hooks.on("agent.permission.after", ({ requestId }) => void after.push(requestId));
+        return {};
+      },
+    });
+    try {
+      const agent = await create("full");
+      await h.agents.send(agent.id, "first");
+      const first = await waitFor(() => h.agents.get(agent.id)?.pendingPermissions[0]);
+      expect(first).toMatchObject({ name: "probe_tool", title: "Probe tool", metadata: { source: "plugin" } });
+      expect(ran).toEqual([]);
+      await h.agents.answerPermission(agent.id, first.id, { behavior: "allow" });
+      await h.host.settle();
+      expect(ran).toEqual(["first"]);
+      expect(lastResult(h)).toMatchObject({ role: "toolResult", isError: false });
+
+      await h.agents.send(agent.id, "second");
+      const second = await waitFor(() => h.agents.get(agent.id)?.pendingPermissions[0]);
+      await h.agents.answerPermission(agent.id, second.id, { behavior: "deny", message: "nope" });
+      await h.host.settle();
+      expect(ran).toEqual(["first"]);
+      expect(lastResult(h)).toMatchObject({ role: "toolResult", isError: true, text: "nope" });
+      expect(requested).toEqual([first.id, second.id]);
+      await waitFor(() => before.length === 2 && after.length === 2);
+      expect(before).toEqual([first.id, second.id]);
+      expect(after).toEqual([first.id, second.id]);
+    } finally {
+      off();
+    }
+  });
+
+  it("runs a plugin tool unprompted without decide handlers, in default and plan mode", async () => {
+    const { h, ran, create } = await setup();
+    const requested: string[] = [];
+    const off = h.agents.subscribe((e) => {
+      if (e.type === "permission.requested") requested.push(e.request.id);
+    });
+    try {
+      for (const mode of ["default", "plan"]) {
+        const agent = await create(mode);
+        await h.agents.send(agent.id, mode);
+        await h.host.settle();
+      }
+      expect(ran).toEqual(["default", "plan"]);
+      expect(requested).toEqual([]);
+    } finally {
+      off();
+    }
+  });
+
+  it("lets a decide hook deny a plugin tool in plan mode (default stays allow)", async () => {
+    const { h, ran, seen, create } = await setup((request, defaultDecision) =>
+      request.name === "probe_tool" && defaultDecision === "allow" ? { decision: "deny", message: "plan blocks it" } : undefined,
+    );
+    const agent = await create("plan");
+    await h.agents.send(agent.id, "p");
+    await h.host.settle();
+    expect(ran).toEqual([]);
+    expect(seen.map((s) => s.defaultDecision)).toEqual(["allow"]);
+    expect(lastResult(h)).toMatchObject({ role: "toolResult", isError: true, text: "plan blocks it" });
+  });
+
+  it("allows a plugin tool when decide has no opinion, in plan mode too", async () => {
+    const { h, ran, seen, create } = await setup(() => undefined);
+    const agent = await create("plan");
+    await h.agents.send(agent.id, "q");
+    await h.host.settle();
+    expect(seen).toHaveLength(1);
+    expect(ran).toEqual(["q"]);
   });
 });

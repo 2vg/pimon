@@ -493,8 +493,10 @@ export interface AgentToolContext {
 }
 
 /**
- * A custom agent tool; build it with `defineAgentTool`. Plugin tools skip the permission gate:
- * check the caller yourself.
+ * A custom agent tool; build it with `defineAgentTool`. Plugin tools skip the daemon-home guard and
+ * the mode's default (they are allowed in every mode, plan too), but each call goes through
+ * `agent.permission.decide` with `defaultDecision: "allow"` and `request.metadata.source === "plugin"`,
+ * so a hook can deny or ask. Still check the caller yourself.
  */
 export interface AgentToolDefinition {
   /** Snake case, unique per agent, never a built-in tool's name. */
@@ -609,9 +611,11 @@ export interface HookMap {
     } & Durable,
   ) => unknown;
   /**
-   * Pre-gate decision (awaited, may be async) for a built-in tool call (after the non-overridable daemon-home
-   * guard). Returning a decision overrides `defaultDecision`; `deny` wins immediately, `ask` beats
-   * `allow` across plugins. Each handler gets the decision so far as `defaultDecision`.
+   * Pre-gate decision (awaited, may be async) for a tool call: built-in tools (after the
+   * non-overridable daemon-home guard) and plugin tools (`request.metadata.source === "plugin"`,
+   * `defaultDecision` always `"allow"`; return nothing for them unless you mean to gate them).
+   * Returning a decision overrides `defaultDecision`; `deny` wins immediately, `ask` beats `allow`
+   * across plugins. Each handler gets the decision so far as `defaultDecision`.
    */
   "agent.permission.decide": (payload: {
     agent: HookAgent;

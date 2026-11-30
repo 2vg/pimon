@@ -990,8 +990,8 @@ export class PiAgentHost {
       const next = (await handler({ request: opened })) as OpenRequest | undefined;
       if (next) opened = next;
     }
-    // Plugin tools never replace a builtin (it would skip the daemon-home guard and the permission
-    // gate), and two tools never share a name.
+    // Plugin tools never replace a builtin (it would skip the daemon-home guard and the mode's
+    // default decision), and two tools never share a name.
     const names = new Set<string>();
     for (const tool of opened.tools) {
       if (BUILTIN_TOOLS.has(tool.name)) throw new Error(`Tool ${tool.name} for ${record.id} has a built-in tool's name`);
@@ -1083,7 +1083,7 @@ export class PiAgentHost {
     opened: { appendSystemPrompt?: string[]; tools: AgentToolDefinition[] },
     waiting: Map<string, (response: Json) => void>,
   ): void {
-    const pluginTools = new Set(opened.tools.map((tool) => tool.name));
+    const pluginTools = new Map(opened.tools.map((tool) => [tool.name, tool]));
     for (const tool of opened.tools) {
       pi.registerTool({
         name: tool.name,
@@ -1109,26 +1109,36 @@ export class PiAgentHost {
     }
     pi.on("tool_call", async (event, ctx) => {
       const input = (event.input ?? {}) as Json;
-      // Plugin tools are the plugin's own and check their caller themselves.
-      if (pluginTools.has(event.toolName)) return undefined;
-      // The daemon's own files (token, auth, every agent's sessions) are off limits in every mode.
-      // The cwd the tool itself resolves against (`ctx.cwd || cwd` in Pi's tools).
-      const cwd = ctx.cwd || record.cwd;
-      const secret = protectedTarget(event.toolName, input, cwd, this.protectedDirs, this.protectedExceptions);
-      if (secret !== null) {
-        this.note(`denied ${record.id} ${event.toolName} ${secret}: daemon home`);
-        return { block: true, reason: `Access denied: ${secret} is inside the daemon's own data directory.` };
-      }
-      const mode = (record.currentModeId ?? "default") as ModeId;
-      const read = READ_ONLY_BUILTINS.has(event.toolName);
-      const defaultDecision: "allow" | "deny" | "ask" =
-        mode === "full" ? "allow" : read && !this.gatesReads(record) ? "allow" : !read && mode === "plan" ? "deny" : "ask";
       const decideHandlers = this.hooks.get("agent.permission.decide") ?? [];
-      if (decideHandlers.length === 0) {
-        if (defaultDecision === "allow") return undefined;
-        if (defaultDecision === "deny") return { block: true, reason: "Plan mode is read-only." };
+      const pluginTool = pluginTools.get(event.toolName);
+      let defaultDecision: "allow" | "deny" | "ask";
+      if (pluginTool) {
+        // Plugin tools default to allow in every mode (plan too) and skip the daemon-home check: their
+        // path-like arguments name plugin data. `agent.permission.decide` hooks may tighten them.
+        if (decideHandlers.length === 0) return undefined;
+        defaultDecision = "allow";
+      } else {
+        // The daemon's own files (token, auth, every agent's sessions) are off limits in every mode.
+        // The cwd the tool itself resolves against (`ctx.cwd || cwd` in Pi's tools).
+        const cwd = ctx.cwd || record.cwd;
+        const secret = protectedTarget(event.toolName, input, cwd, this.protectedDirs, this.protectedExceptions);
+        if (secret !== null) {
+          this.note(`denied ${record.id} ${event.toolName} ${secret}: daemon home`);
+          return { block: true, reason: `Access denied: ${secret} is inside the daemon's own data directory.` };
+        }
+        const mode = (record.currentModeId ?? "default") as ModeId;
+        const read = READ_ONLY_BUILTINS.has(event.toolName);
+        defaultDecision =
+          mode === "full" ? "allow" : read && !this.gatesReads(record) ? "allow" : !read && mode === "plan" ? "deny" : "ask";
+        if (decideHandlers.length === 0) {
+          if (defaultDecision === "allow") return undefined;
+          if (defaultDecision === "deny") return { block: true, reason: "Plan mode is read-only." };
+        }
       }
-      const request = permissionRequestOf(`perm-${this.nextRequest++}`, event.toolName, input);
+      const base = permissionRequestOf(`perm-${this.nextRequest++}`, event.toolName, input);
+      const request: PermissionRequest = pluginTool
+        ? { ...base, title: pluginTool.title ?? base.name, metadata: { ...(base.metadata as object | undefined), source: "plugin" } }
+        : base;
       this.indexDirty = true;
       if (decideHandlers.length > 0) {
         let decision: "allow" | "deny" | "ask" = defaultDecision;

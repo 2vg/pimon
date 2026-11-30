@@ -29,6 +29,7 @@ export interface PermissionRequest {
   detail: Json;
   /** Extra answer buttons; empty for plain allow/deny. */
   actions: Array<{ id: string; label: string; behavior: "allow" | "deny" }>;
+  /** `source: "plugin"` on a plugin tool's call (`detail.type` is then `"unknown"`). */
   metadata?: Json;
 }
 

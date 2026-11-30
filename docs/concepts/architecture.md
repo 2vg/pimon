@@ -52,7 +52,7 @@ So a plugin sees exactly one surface: the `PluginContext` it gets in `start(ctx)
 
 1. A client (CLI, plugin UI, peer) calls the HTTP API or a plugin calls `ctx.agents`.
 2. The host opens or reuses the agent's Pi session; `agent.open.before` hooks may add tools, prompts and extensions.
-3. Pi runs the turn. Each built-in tool call passes the daemon-home guard, then `agent.permission.decide` hooks, then the mode's default (allow / ask / deny).
+3. Pi runs the turn. Each built-in tool call passes the daemon-home guard, then `agent.permission.decide` hooks, then the mode's default (allow / ask / deny). A plugin tool call skips the guard and goes to the same hooks with default `allow` in every mode (`request.metadata.source` is `"plugin"`).
 4. Live events stream to subscribers (`/agents/stream`); lifecycle changes become bus events (`agent/...`) that rules and plugins react to.
 
 ## Inspiration and credits
