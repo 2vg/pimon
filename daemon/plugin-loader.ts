@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { type Api, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import type { EventLayer } from "../events/index.ts";
@@ -150,15 +151,7 @@ function checkPlugin(value: unknown, where: string): PimonPlugin {
   return plugin as PimonPlugin;
 }
 
-function toModelInfo(model: {
-  provider: string;
-  id: string;
-  name?: string;
-  reasoning?: boolean;
-  contextWindow?: number;
-  maxTokens?: number;
-  input?: string[];
-}): ModelInfo {
+export function toModelInfo(model: Model<Api>): ModelInfo {
   return {
     provider: model.provider,
     id: model.id,
@@ -168,6 +161,7 @@ function toModelInfo(model: {
     ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
     ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
     ...(model.input ? { input: [...model.input] } : {}),
+    thinkingLevels: getSupportedThinkingLevels(model),
   };
 }
 
@@ -244,8 +238,8 @@ function createModelsApi(
   track: (dispose: () => unknown) => () => void,
 ): ModelsApi {
   return {
-    list: (providerId) => modelRuntime.getModels(providerId).map((m) => toModelInfo(m as never)),
-    available: async (providerId) => (await modelRuntime.getAvailable(providerId)).map((m) => toModelInfo(m as never)),
+    list: (providerId) => modelRuntime.getModels(providerId).map(toModelInfo),
+    available: async (providerId) => (await modelRuntime.getAvailable(providerId)).map(toModelInfo),
     providers: (): ProviderInfo[] =>
       modelRuntime.getProviders().map((p) => {
         let modelCount = 0;

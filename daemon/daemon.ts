@@ -33,7 +33,7 @@ import { DEFAULT_PORT, defaultPimonHome, isLoopbackHost, parsePort, PimonClientE
 import { PLUGIN_API_VERSION, PLUGIN_SDK_VERSION, SYSTEM_PROMPT_BASES } from "../sdk/plugin.ts";
 import { acquireLock } from "./lock.ts";
 import { PeerManager } from "./peers.ts";
-import { createPluginRuntime, PluginManager } from "./plugin-loader.ts";
+import { createPluginRuntime, PluginManager, toModelInfo } from "./plugin-loader.ts";
 import { parseThinkingLevel, readSettings } from "./settings.ts";
 
 const home = defaultPimonHome();
@@ -743,16 +743,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
       return send(
         res,
         200,
-        modelRuntime.getModels(provider).map((m) => ({
-          provider: m.provider,
-          id: m.id,
-          ref: `${m.provider}/${m.id}`,
-          name: m.name,
-          reasoning: Boolean(m.reasoning),
-          contextWindow: m.contextWindow,
-          maxTokens: m.maxTokens,
-          ...(m.input ? { input: [...m.input] } : {}),
-        })),
+        modelRuntime.getModels(provider).map((m) => toModelInfo(m)),
       );
     }
     // Idempotent: deleting an agent that is gone answers `{ deleted: false }`.

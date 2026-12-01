@@ -3,6 +3,7 @@
 // under `peer/<name>/<topic>` (with loop prevention and Last-Event-ID reconnection).
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import type { EventLayer } from "../events/index.ts";
 import type { PiAgentHost } from "../host/pi-agent-host.ts";
@@ -390,6 +391,7 @@ export class PeerManager {
         reasoning: Boolean(m.reasoning),
         ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
         ...(m.maxTokens !== undefined ? { maxTokens: m.maxTokens } : {}),
+        thinkingLevels: getSupportedThinkingLevels(m),
       },
     }));
     const errors: Record<string, string> = {};

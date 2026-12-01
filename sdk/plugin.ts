@@ -126,6 +126,8 @@ export interface ModelInfo {
   maxTokens?: number;
   /** Input kinds, e.g. `["text", "image"]`. */
   input?: string[];
+  /** Supported thinking levels, e.g. `["off", "minimal", "low", "medium", "high", "xhigh"]`; `["off"]` when not reasoning. */
+  thinkingLevels?: string[];
 }
 
 /** A model provider and its auth state. */

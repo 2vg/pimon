@@ -117,6 +117,7 @@ A model in the daemon's catalog.
 | `contextWindow?` | `number` | Context window, in tokens. |
 | `maxTokens?` | `number` | Maximum output tokens. |
 | `input?` | `string[]` | Input kinds, e.g. `["text", "image"]`. |
+| `thinkingLevels?` | `string[]` | Supported thinking levels, e.g. `["off", "minimal", "low", "medium", "high", "xhigh"]`; `["off"]` when not reasoning. |
 
 #### `ProviderInfo`
 
