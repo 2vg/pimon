@@ -325,7 +325,7 @@ export interface CreateAgentInput {
   /** The creating agent; such children gate reads by default. */
   parentId?: string;
   title?: string | null;
-  /** Background/helper agents stay off the event bus's `agent/*` lifecycle topics. */
+  /** Background/helper agents stay off the event bus's `agent/*` lifecycle topics and get no `ask_user` tool. */
   background?: boolean;
   /** Sent as the first message once the session is open. */
   prompt?: string;
@@ -345,7 +345,7 @@ export interface CreateAgentInput {
   compaction?: boolean;
   /** Reads (read/grep/find/ls) also ask permission. Default: on for agents with a parent. */
   gateReads?: boolean;
-  /** Built-in tools (`bash`, `write`, ...) this agent does not get. Kept across restarts. */
+  /** Built-in tools (`bash`, `write`, `ask_user`, ...) this agent does not get. Kept across restarts. */
   disabledTools?: string[];
   /** Skill directories loaded for this agent's Pi session. Kept across restarts. */
   skillPaths?: string[];
@@ -414,6 +414,13 @@ export interface PermissionResponse {
   behavior: "allow" | "deny";
   /** Told to the model when denied. */
   message?: string;
+  /**
+   * Required to allow a `kind: "question"` request: `{ answers: { [header]: string } }` with at
+   * least one of its headers (else the answer is refused and the request stays pending). Unknown
+   * headers are dropped and each answer is cut at 10,000 characters; the resolved response carries
+   * the request's `input` plus the kept `answers`. Ignored for `kind: "tool"` requests.
+   */
+  updatedInput?: Json;
   /** True when the request was cancelled by abort, timeout, close, archive, delete, or daemon restart. */
   cancelled?: boolean;
   /** Machine-readable cancellation reason when `cancelled` is true (e.g. `"timeout"`, `"aborted"`, `"daemon_restarted"`). */
@@ -687,7 +694,9 @@ export interface HookMap {
    * non-overridable daemon-home guard) and plugin tools (`request.metadata.source === "plugin"`,
    * `defaultDecision` always `"allow"`; return nothing for them unless you mean to gate them).
    * Returning a decision overrides `defaultDecision`; `deny` wins immediately, `ask` beats `allow`
-   * across plugins. Each handler gets the decision so far as `defaultDecision`.
+   * across plugins. Each handler gets the decision so far as `defaultDecision`. An `ask_user` call
+   * (`request.kind === "question"`) starts at `"ask"` in every mode and `allow` is ignored for it
+   * (only the person can answer); `deny` (with its message) and `ask` apply.
    */
   "agent.permission.decide": (payload: {
     agent: HookAgent;

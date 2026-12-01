@@ -75,6 +75,20 @@ export function parseArgs(argv: string[]): ParsedArgs {
   return { positionals, flags };
 }
 
+/** `Header=answer` arguments as `{ Header: answer }`; split at the first `=`, so answers may hold `=`. */
+export function parseAnswers(pairs: string[]): Record<string, string> {
+  const answers: Record<string, string> = {};
+  for (const pair of pairs) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) throw new Error(`Expected Header=answer, got "${pair}"`);
+    const header = pair.slice(0, eq);
+    if (Object.hasOwn(answers, header)) throw new Error(`Header "${header}" is answered twice`);
+    // defineProperty: a `__proto__` header stays an own key instead of setting the prototype.
+    Object.defineProperty(answers, header, { value: pair.slice(eq + 1), enumerable: true, writable: true, configurable: true });
+  }
+  return answers;
+}
+
 export function strFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
   const val = flags[key];
   return typeof val === "string" ? val : undefined;
@@ -200,6 +214,7 @@ Agents (local or --peer <name>):
   pimon agent send <id> <text> [--peer <name>]
   pimon agent approve <id> <requestId> [--message <text>]
   pimon agent deny <id> <requestId> [--message <text>]
+  pimon agent answer <id> <requestId> "Header=answer" ...   Answer a question request
   pimon agent abort <id> [--peer <name>]
   pimon agent archive <id> [--peer <name>]
 

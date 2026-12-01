@@ -41,8 +41,8 @@ export interface CoreEventMap {
   "agent/turn/failed": AgentEventBase & { turnId: string | null; outcome: { kind: "failed"; error: { message: string } } };
   /** A turn was canceled; `outcome.reason` says why. */
   "agent/turn/canceled": AgentEventBase & { turnId: string | null; outcome: { kind: "canceled"; reason: string } };
-  /** A tool call is waiting for a permission answer. */
-  "agent/permission/requested": AgentEventBase & { requestId: string; kind: "tool" };
+  /** A tool call is waiting for a permission answer, or (`kind: "question"`) for the person's answers. */
+  "agent/permission/requested": AgentEventBase & { requestId: string; kind: "tool" | "question" };
 
   /** `rules.json` and the agents' rule files were (re)loaded. */
   "bus/rules/loaded": { rules: number; timers: number };

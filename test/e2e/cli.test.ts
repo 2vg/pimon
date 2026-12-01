@@ -218,6 +218,12 @@ export const brains = {
       await expect(cli(["agent", "watch", "agent-nope", "--home", home])).rejects.toMatchObject({ stderr: expect.stringContaining("No such agent agent-nope") });
 
       await expect(cli(["agent", "deny", created.id, "req-bogus", "--home", home])).rejects.toMatchObject({ stderr: expect.stringContaining("HTTP 404") });
+      // `answer` must never approve a tool request (it would send `allow`).
+      await expect(cli(["agent", "answer", created.id, requestId, "X=y", "--home", home])).rejects.toMatchObject({ stderr: expect.stringContaining("is not a question") });
+      await expect(cli(["agent", "answer", created.id, "req-bogus", "X=y", "--home", home])).rejects.toMatchObject({ stderr: expect.stringContaining("No pending question req-bogus") });
+      const stillPending = JSON.parse((await cli(["agent", "show", created.id, "--home", home, "--json"])).stdout);
+      expect(stillPending.pendingPermissions.map((p: { id: string }) => p.id)).toEqual([requestId]);
+      expect(existsSync(path.join(work, "note.txt"))).toBe(false);
       expect((await cli(["agent", "approve", created.id, requestId, "--home", home])).stdout).toContain(`Approved ${requestId}`);
       await until(() => /\[turn\] \S+ completed/.test(watched), "the turn to complete");
       expect(existsSync(path.join(work, "note.txt"))).toBe(true);
@@ -227,6 +233,59 @@ export const brains = {
     } finally {
       watch.kill();
     }
+  });
+
+  it("shows an ask_user question, refuses a bare approve over HTTP (400), and answers it with Header=value", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "pimon-cli-ask-"));
+    dirs.push(home);
+    const port = await freePort();
+    homesToStop.push({ home, port });
+    const brains = path.join(home, "brains.mjs");
+    const questions = [
+      { question: "Which filter?", header: "Filter", options: [{ label: "all", description: "everything" }, { label: "mine" }] },
+      { question: "Anything else?", header: "Note" },
+    ];
+    writeFileSync(
+      brains,
+      `import { pathToFileURL } from "node:url";
+const { call, say } = await import(pathToFileURL(${JSON.stringify(path.join(ROOT, "host", "scripted-models.ts"))}).href);
+export const brains = {
+  questioner: (view) => (view.last.role === "toolResult" ? say("GOT " + view.last.text.replace(/\\n/g, " | ")) : call("ask_user", { questions: ${JSON.stringify(questions)} })),
+};\n`,
+    );
+    const cli = runner(["--import", "tsx", path.join(ROOT, "cli", "pimon.ts")], { PIMON_BRAINS: brains });
+    await cli(["init", "--home", home, "--port", String(port)]);
+    await cli(["start", "-d", "--home", home]);
+    const created = JSON.parse((await cli(["agent", "create", "--home", home, "--model", "faux/questioner", "--json"])).stdout);
+    await cli(["agent", "send", created.id, "go", "--home", home]);
+    let requestId = "";
+    const deadline = Date.now() + 15_000;
+    while (!requestId) {
+      if (Date.now() > deadline) throw new Error("no question request");
+      const shown = JSON.parse((await cli(["agent", "show", created.id, "--home", home, "--json"])).stdout);
+      requestId = shown.pendingPermissions[0]?.id ?? "";
+      if (requestId) expect(shown.pendingPermissions[0]).toMatchObject({ kind: "question", name: "ask_user", title: "Which filter?" });
+      else await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const human = (await cli(["agent", "show", created.id, "--home", home])).stdout;
+    expect(human).toContain("[Filter] Which filter?");
+    expect(human).toContain("  - all: everything");
+    expect(human).toContain(`pimon agent answer ${created.id} ${requestId} "<header>=<answer>"`);
+
+    await expect(cli(["agent", "approve", created.id, requestId, "--home", home])).rejects.toMatchObject({ stderr: expect.stringContaining("HTTP 400") });
+    await expect(cli(["agent", "answer", created.id, requestId, "--home", home])).rejects.toMatchObject({ stderr: expect.stringContaining("Usage: pimon agent answer") });
+    const still = JSON.parse((await cli(["agent", "show", created.id, "--home", home, "--json"])).stdout);
+    expect(still.pendingPermissions.map((p: { id: string }) => p.id)).toEqual([requestId]);
+
+    expect((await cli(["agent", "answer", created.id, requestId, "Filter=mine", "Note=a=b", "--home", home])).stdout).toContain(`Answered ${requestId}`);
+    const until = Date.now() + 15_000;
+    let text = "";
+    while (!text.includes("[assistant] GOT")) {
+      if (Date.now() > until) throw new Error(`no answer in:\n${text}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      text = (await cli(["agent", "show", created.id, "--home", home])).stdout;
+    }
+    expect(text).toContain("Filter (Which filter?): mine | Note (Anything else?): a=b");
   });
 });
 

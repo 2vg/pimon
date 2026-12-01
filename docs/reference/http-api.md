@@ -46,10 +46,19 @@ Errors are `{"error": "<message>"}`.
 | `POST /agents/<id>/abort` | | Stop the running turn. |
 | `POST /agents/<id>/archive` | | Returns `{archivedAt}`. |
 | `POST /agents/<id>/unarchive` | | Returns the agent. |
-| `POST /agents/<id>/permissions/<requestId>` | `{behavior: "allow"\|"deny", message?}` | Answer a pending request (404 if not pending). |
+| `POST /agents/<id>/permissions/<requestId>` | `{behavior: "allow"\|"deny", message?, updatedInput?}` | Answer a pending request (404 if not pending). Allowing a `kind: "question"` request needs `updatedInput` (see below); without it the answer is a `400` and the request stays pending. |
 | `GET /agents/stream` | `?agentId=<id>` | **SSE** of live agent events, `event: <type>` (see below). |
 
 `/agents/stream` event types: `created`, `updated`, `archived`, `closed`, `deleted`, `status`, `turn.started`, `turn.ended`, `permission.requested`, `permission.resolved`, `timeline`, `delta`, `thinking`, `tool.start`, `tool.end`, `message.end`. It has no ids and no replay; re-read `GET /agents/<id>` after reconnecting.
+
+### Questions (`ask_user`)
+
+Every agent (except `background` ones, or with `"ask_user"` in `disabledTools`) has a built-in `ask_user` tool to ask the person 1-4 questions. A call becomes a pending request with `kind: "question"`, `name: "ask_user"`, `title` = the first line of the first question (at most 160 characters), and `input.questions`: `[{question, header, options: [{label, description?}], multiSelect, allowOther}]` (defaults filled in: `options: []`, `multiSelect: false`, `allowOther: true`). Headers are trimmed, 1-40 characters on one line without `=`, and unique within a call; a call with duplicate headers or other invalid input fails at once, with no request.
+
+- It is asked in every mode (`full` does not skip it, `plan` does not deny it). An `agent.permission.decide` hook may `deny` or `ask`, but its `allow` is ignored.
+- Answer: `{"behavior": "allow", "updatedInput": {"answers": {"<header>": "<text>"}}}` with at least one of the request's headers. Unknown headers are dropped and each answer is cut at 10,000 characters; `permission.resolved` carries the request's `input` plus the kept `answers`. The model gets each header, question and answer (`(no answer)` for the ones left out). An answer is one string per header: join several picks of a `multiSelect` question into it. `allowOther: false` is a hint for UIs; Core only checks that headers are known and values are strings.
+- Dismiss: `{"behavior": "deny", "message"?}`; the model is told the message, or that the user dismissed the question.
+- Abort, `permissionTimeoutMs`, close and restart end a pending question like any other request.
 
 ## Plugins and RPC
 

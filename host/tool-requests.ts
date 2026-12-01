@@ -9,21 +9,70 @@ import {
   createWriteToolDefinition,
   detectSupportedImageMimeTypeFromFile,
 } from "@earendil-works/pi-coding-agent";
+import { z } from "zod";
 
 export type Json = Record<string, unknown>;
 
-/** A tool call waiting for the person's allow or deny (`AgentApi.answerPermission`). */
+/** The built-in tool an agent uses to ask the person questions (a `kind: "question"` request). */
+export const ASK_USER_TOOL = "ask_user";
+
+/** `ask_user`'s input: 1-4 questions, each with a unique `header` that keys its answer. */
+export const AskUserInput = z.object({
+  questions: z
+    .array(
+      z.object({
+        /** The full question. */
+        question: z.string().min(1).max(2_000).describe("The full question to ask the user."),
+        /** A short label for the question; the answer is keyed by it (one line, no `=`). */
+        header: z
+          .string()
+          .trim()
+          .min(1)
+          .max(40)
+          .regex(/^[^=\r\n]*$/, "A header is one line without =")
+          .describe("A short unique label (max 40 chars, one line, no '='); the answer is keyed by it."),
+        /** Choices to offer; none for a free-text question. */
+        options: z
+          .array(
+            z.object({
+              label: z.string().min(1).max(200).describe("The choice as shown to the user."),
+              description: z.string().max(1_000).optional().describe("What picking this choice means."),
+            }),
+          )
+          .max(8)
+          .default([])
+          .describe("Choices to offer (max 8); omit for a free-text question."),
+        /** Several options may be picked. */
+        multiSelect: z.boolean().default(false).describe("Whether several options may be picked."),
+        /** The person may answer with their own text instead of an option. */
+        allowOther: z.boolean().default(true).describe("Whether the user may type their own answer instead of an option."),
+      }),
+    )
+    .min(1)
+    .max(4)
+    .refine((questions) => new Set(questions.map((q) => q.header)).size === questions.length, {
+      message: "Each question needs a unique header",
+    })
+    .describe("1-4 questions to ask the user, each with a unique header."),
+});
+
+/** A tool call waiting for the person's answer (`AgentApi.answerPermission`). */
 export interface PermissionRequest {
   /** `perm-<n>`; answer with this id. */
   id: string;
   /** Always `pi`. */
   provider: string;
-  /** Display name of the tool, e.g. `Bash`, `Edit`. */
+  /** Display name of the tool, e.g. `Bash`, `Edit`; `ask_user` for a question. */
   name: string;
-  kind: "tool";
-  /** One line for a prompt, e.g. `Bash: npm test`. */
+  /**
+   * `tool`: allow or deny the call. `question`: the agent asks the person (`input.questions`, each
+   * with `question`, `header`, `options`, `multiSelect`, `allowOther`); allow with
+   * `updatedInput: { answers: { [header]: string } }`, or deny to dismiss it.
+   */
+  kind: "tool" | "question";
+  /** One line for a prompt, e.g. `Bash: npm test`; a question's first line (at most 160 characters). */
   title: string;
-  /** The tool's arguments, normalized (e.g. `{ command }`, `{ file_path }`). */
+  /** The tool's arguments, normalized (e.g. `{ command }`, `{ file_path }`, `{ questions }`). */
   input: Json;
   /** A typed summary for UIs: `{ type: "shell" | "read" | "edit" | ..., ... }`. */
   detail: Json;
@@ -38,6 +87,16 @@ export const READ_ONLY_BUILTINS: ReadonlySet<string> = new Set(["read", "grep", 
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+/** Longest question `title` (UTF-16 code units). */
+const MAX_TITLE_CHARS = 160;
+
+/** The first line of a text, trimmed and cut to `MAX_TITLE_CHARS` with `...`. */
+function oneLine(text: string): string {
+  const line = text.trim().split(/\r\n|\r|\n/)[0]!.trim();
+  if (line.length <= MAX_TITLE_CHARS) return line;
+  return `${line.slice(0, MAX_TITLE_CHARS - 3).replace(/[\uD800-\uDBFF]$/, "")}...`;
 }
 
 /** The permission request for one Pi tool call. */
@@ -100,15 +159,61 @@ export function permissionRequestOf(id: string, toolName: string, input: Json): 
         detail: { type: "search", query, toolName },
       };
     }
-    default:
+    case ASK_USER_TOOL: {
+      // Malformed input (the timeline sees calls before validation) falls through to the generic shape.
+      const parsed = AskUserInput.safeParse(input);
+      if (!parsed.success) break;
+      const { questions } = parsed.data;
       return {
         ...base,
-        name: toolName,
-        title: toolName,
-        input,
+        kind: "question",
+        name: ASK_USER_TOOL,
+        title: oneLine(questions[0]!.question),
+        input: { questions },
         detail: { type: "unknown" },
       };
+    }
   }
+  return {
+    ...base,
+    name: toolName,
+    title: toolName,
+    input,
+    detail: { type: "unknown" },
+  };
+}
+
+/** Longest answer kept per question (UTF-16 code units). */
+const MAX_ANSWER_CHARS = 10_000;
+
+const isPlainObject = (value: unknown): value is Json =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * The answers in a question request's `updatedInput`: only its questions' headers with string
+ * values, each clipped without splitting a surrogate pair; null when none is left.
+ */
+export function questionAnswers(request: PermissionRequest, updatedInput: unknown): Record<string, string> | null {
+  if (!isPlainObject(updatedInput) || !isPlainObject(updatedInput.answers)) return null;
+  const given = updatedInput.answers;
+  const answers: Record<string, string> = {};
+  for (const { header } of (request.input.questions ?? []) as Array<{ header: string }>) {
+    const value = Object.hasOwn(given, header) ? given[header] : undefined;
+    if (typeof value !== "string") continue;
+    let clipped = value.slice(0, MAX_ANSWER_CHARS);
+    if (clipped.length < value.length && /[\uD800-\uDBFF]$/.test(clipped)) clipped = clipped.slice(0, -1);
+    // defineProperty: a `__proto__` header stays an own key instead of setting the prototype.
+    Object.defineProperty(answers, header, { value: clipped, enumerable: true, writable: true, configurable: true });
+  }
+  return Object.keys(answers).length > 0 ? answers : null;
+}
+
+/** What `ask_user` tells the model: each question's header and the person's answer. */
+export function formatAnswers(questions: Array<{ header: string; question: string }>, answers: Record<string, string>): string {
+  const lines = questions.map(({ header, question }) =>
+    Object.hasOwn(answers, header) ? `${header} (${question}): ${answers[header]}` : `${header} (${question}): (no answer)`,
+  );
+  return `The user answered:\n${lines.join("\n")}`;
 }
 
 /** The running-tool item on an agent's timeline (activity lines read it). */

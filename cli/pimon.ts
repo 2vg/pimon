@@ -23,7 +23,7 @@ import {
   PimonClientError,
   readLocalConnection,
 } from "../sdk/client-node.ts";
-import { boolFlag, parseArgs, portFlag, printHelp, printTable, strFlag, valueFlag } from "./args.ts";
+import { boolFlag, parseAnswers, parseArgs, portFlag, printHelp, printTable, strFlag, valueFlag } from "./args.ts";
 import { cmdInit, cmdLogs, cmdStart, cmdStatus, cmdStop } from "./daemon-control.ts";
 import { installService, renderService, serviceStatus, uninstallService } from "./service.ts";
 
@@ -391,7 +391,12 @@ async function cmdAgent(home: string, args: string[], flags: Record<string, stri
       console.log("  pending permission requests:");
       for (const request of agent.pendingPermissions) {
         console.log(`    ${request.id}  ${request.title || request.name}`);
-        console.log(`      pimon agent approve ${agent.id} ${request.id}   |   pimon agent deny ${agent.id} ${request.id}`);
+        if (request.kind === "question") {
+          for (const text of questionLines(request)) console.log(`      ${text}`);
+          console.log(`      pimon agent answer ${agent.id} ${request.id} "<header>=<answer>" ...   |   pimon agent deny ${agent.id} ${request.id}`);
+        } else {
+          console.log(`      pimon agent approve ${agent.id} ${request.id}   |   pimon agent deny ${agent.id} ${request.id}`);
+        }
       }
     }
     const timeline = agent.timeline ?? [];
@@ -438,6 +443,22 @@ async function cmdAgent(home: string, args: string[], flags: Record<string, stri
     return;
   }
 
+  if (sub === "answer") {
+    const [, id, requestId, ...pairs] = args;
+    if (!id || !requestId || pairs.length === 0) throw new Error('Usage: pimon agent answer <id> <requestId> "Header=answer" ...');
+    const answers = parseAnswers(pairs);
+    // Never send `allow` to a tool request: that would approve it.
+    const agent = await api.get(id);
+    if (!agent) throw new Error(`No such agent ${id}`);
+    const pending = agent.pendingPermissions.find((p) => p.id === requestId);
+    if (!pending) throw new Error(`No pending question ${requestId} on ${id}`);
+    if (pending.kind !== "question") throw new Error(`${requestId} on ${id} is not a question; use pimon agent approve|deny ${id} ${requestId}`);
+    await api.answerPermission(id, requestId, { behavior: "allow", updatedInput: { answers } });
+    if (asJson) console.log(JSON.stringify({ ok: true, id, requestId, answers }));
+    else console.log(`Answered ${requestId} on ${id}`);
+    return;
+  }
+
   if (sub === "send") {
     const id = args[1];
     const text = args.slice(2).join(" ");
@@ -477,7 +498,25 @@ function timelineLine(item: Record<string, unknown>): string {
 }
 
 function permissionLine(agentId: string, request: PermissionRequest): string {
+  if (request.kind === "question") {
+    const head = `[permission] ${request.id} question  (pimon agent answer ${agentId} ${request.id} "<header>=<answer>" ... | pimon agent deny ${agentId} ${request.id})`;
+    return [head, ...questionLines(request).map((text) => `  ${text}`)].join("\n");
+  }
   return `[permission] ${request.id} ${request.title || request.name}  (pimon agent approve|deny ${agentId} ${request.id})`;
+}
+
+/** A question request's questions (`[header] question`) and their options. */
+function questionLines(request: PermissionRequest): string[] {
+  const questions = (Array.isArray(request.input.questions) ? request.input.questions : []) as Array<{
+    header: string;
+    question: string;
+    options?: Array<{ label: string; description?: string }>;
+    multiSelect?: boolean;
+  }>;
+  return questions.flatMap((q) => [
+    `[${q.header}] ${q.question}${q.multiSelect ? " (several allowed)" : ""}`,
+    ...(q.options ?? []).map((o) => `  - ${o.label}${o.description ? `: ${o.description}` : ""}`),
+  ]);
 }
 
 let midLine = false;

@@ -43,7 +43,8 @@ All agent commands accept `--peer <name>` to act on a peer's agent instead (see 
 | `pimon agent watch <id>` | Stream the agent's events until Ctrl+C. |
 | `pimon agent send <id> <text...>` | Send a message (steers a running turn). |
 | `pimon agent approve <id> <requestId> [--message <text>]` | Allow a pending permission request. |
-| `pimon agent deny <id> <requestId> [--message <text>]` | Deny it. |
+| `pimon agent deny <id> <requestId> [--message <text>]` | Deny it (dismisses a question). |
+| `pimon agent answer <id> <requestId> "Header=answer" ...` | Answer an `ask_user` question request, one argument per question header (split at the first `=`; each header once). Refuses a request that is not a pending question (use `approve`/`deny` for tool requests). |
 | `pimon agent abort <id>` | Stop the running turn. |
 | `pimon agent archive <id>` | Archive the agent. |
 

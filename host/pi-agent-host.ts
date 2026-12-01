@@ -77,11 +77,15 @@ import {
   writeAtomic,
 } from "./state-store.ts";
 import {
+  ASK_USER_TOOL,
+  AskUserInput,
+  formatAnswers,
   guardedFileTools,
   type Json,
   type PermissionRequest,
   permissionRequestOf,
   protectedTarget,
+  questionAnswers,
   READ_ONLY_BUILTINS,
   timelineToolItem,
 } from "./tool-requests.ts";
@@ -100,7 +104,7 @@ const DELETE_DRAIN_MS = 2_000;
 /** How long `shutdown` waits for in-flight session opens before exiting. */
 const SHUTDOWN_OPEN_DRAIN_MS = 3_000;
 /** Pi's built-in tool names: a plugin tool by one of these would replace the guarded builtin. */
-const BUILTIN_TOOLS: ReadonlySet<string> = new Set(["read", "write", "edit", "bash", "grep", "find", "ls", "powershell"]);
+const BUILTIN_TOOLS: ReadonlySet<string> = new Set(["read", "write", "edit", "bash", "grep", "find", "ls", "powershell", ASK_USER_TOOL]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** How often a long-running host drops archived agents past retention. */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
@@ -120,6 +124,8 @@ interface Live {
   unsubscribe: () => void;
   /** Answers for this agent's pending requests, by request id. */
   waiting: Map<string, (response: Json) => void>;
+  /** The person's answers to `ask_user` calls, by tool call id, from the `tool_call` hook to `execute`. */
+  answered: Map<string, Record<string, string>>;
   /** Extensions bound (declared MCP servers): they get `session_shutdown` before dispose. */
   bound?: boolean;
 }
@@ -1069,6 +1075,7 @@ export class PiAgentHost {
       throw new Error(`systemPromptBase ${String(base)} for ${record.id} is not one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
     }
     const waiting = new Map<string, (response: Json) => void>();
+    const answered = new Map<string, Record<string, string>>();
     const skillPaths = [...new Set((opened.skillPaths ?? []).filter(Boolean))];
     const declaredMcp = this.mcpServers.get(record.id);
     const extensions = [
@@ -1094,7 +1101,7 @@ export class PiAgentHost {
       noThemes: true,
       noContextFiles: true,
       // Pimon's bridge runs first so its daemon-home guard and permission gate cannot be bypassed.
-      extensionFactories: [(pi: ExtensionAPI) => this.bridge(pi, record, opened, base, waiting), ...extensions],
+      extensionFactories: [(pi: ExtensionAPI) => this.bridge(pi, record, opened, base, waiting, answered), ...extensions],
     } as ConstructorParameters<typeof DefaultResourceLoader>[0]);
     await loader.reload();
     const sessionDir = path.join(this.options.dataDir, "sessions");
@@ -1148,7 +1155,7 @@ export class PiAgentHost {
     record.sessionFile = session.sessionFile ?? record.sessionFile;
     this.markDirty(record.id);
     const unsubscribe = session.subscribe((event) => this.onEvent(record, event));
-    const live: Live = { session, unsubscribe, waiting, ...(bound ? { bound } : {}) };
+    const live: Live = { session, unsubscribe, waiting, answered, ...(bound ? { bound } : {}) };
     this.live.set(record.id, live);
     this.sessionCwds.set(session.sessionId, record.cwd);
     this.sessionPromptBases.set(session.sessionId, own?.mode === "replace" ? "none" : base);
@@ -1163,8 +1170,31 @@ export class PiAgentHost {
     opened: { appendSystemPrompt?: string[]; tools: AgentToolDefinition[] },
     base: SystemPromptBase,
     waiting: Map<string, (response: Json) => void>,
+    answered: Map<string, Record<string, string>>,
   ): void {
     const pluginTools = new Map(opened.tools.map((tool) => [tool.name, tool]));
+    // Nobody watches a background agent, so it gets no way to ask. `disabledTools` drops it via Pi's excludeTools.
+    if (!record.background) {
+      pi.registerTool({
+        name: ASK_USER_TOOL,
+        label: "Ask user",
+        description:
+          "Ask the user 1-4 questions and wait for the answers. Give each question a short unique header (the answer is keyed by it) and, optionally, options to choose from.",
+        parameters: z.toJSONSchema(AskUserInput, { io: "input" }) as never,
+        execute: async (toolCallId: string, params: unknown) => {
+          const answers = answered.get(toolCallId);
+          answered.delete(toolCallId);
+          // Only the permission gate stores answers: without them the call was never answered (fail closed).
+          if (!answers) throw new Error("The question was not answered.");
+          return {
+            content: [{ type: "text" as const, text: formatAnswers(AskUserInput.parse(params).questions, answers) }],
+            details: { answers } as never,
+          };
+        },
+      } as never);
+      // A stored answer whose call never ran (aborted, or blocked by a later extension) must not linger.
+      pi.on("tool_execution_end", (event) => void answered.delete(event.toolCallId));
+    }
     for (const tool of opened.tools) {
       pi.registerTool({
         name: tool.name,
@@ -1205,8 +1235,17 @@ export class PiAgentHost {
       const input = (event.input ?? {}) as Json;
       const decideHandlers = this.hooks.get("agent.permission.decide") ?? [];
       const pluginTool = pluginTools.get(event.toolName);
+      const question = event.toolName === ASK_USER_TOOL;
       let defaultDecision: "allow" | "deny" | "ask";
-      if (pluginTool) {
+      if (question) {
+        // Pi's schema check skips the refinements (unique headers): never put a malformed question to the person.
+        const parsed = AskUserInput.safeParse(input);
+        if (!parsed.success) {
+          return { block: true, reason: `Invalid ${ASK_USER_TOOL} input: ${parsed.error.issues.map((i) => i.message).join("; ")}` };
+        }
+        // Only the person can answer: every mode asks, and a decide hook's `allow` is ignored below.
+        defaultDecision = "ask";
+      } else if (pluginTool) {
         if (decideHandlers.length === 0) return undefined;
         defaultDecision = "allow";
       } else {
@@ -1245,7 +1284,7 @@ export class PiAgentHost {
           if (out.decision === "ask") {
             decision = "ask";
             forcedAsk = true;
-          } else if (out.decision === "allow" && !forcedAsk) {
+          } else if (out.decision === "allow" && !forcedAsk && !question) {
             decision = "allow";
           }
         }
@@ -1265,8 +1304,14 @@ export class PiAgentHost {
       } else if (gone()) {
         return { block: true, reason: "The turn was stopped." };
       }
-      if (response.behavior === "allow") return undefined;
-      const message = typeof response.message === "string" ? response.message : "Denied.";
+      if (response.behavior === "allow") {
+        // `answerPermission` stored the checked answers in `updatedInput`; `execute` picks them up by call id.
+        const answers = (response.updatedInput as { answers?: Record<string, string> } | undefined)?.answers;
+        if (question && answers) answered.set(event.toolCallId, answers);
+        return undefined;
+      }
+      const fallback = question ? "The user dismissed the question." : "Denied.";
+      const message = typeof response.message === "string" && response.message ? response.message : fallback;
       return { block: true, reason: message };
     });
   }
@@ -1335,8 +1380,19 @@ export class PiAgentHost {
   async answerPermission(id: string, requestId: string, response: PermissionResponse): Promise<void> {
     const record = this.require(id);
     const resolve = this.live.get(id)?.waiting.get(requestId);
-    if (!resolve || !record.pendingPermissions.some((p) => p.id === requestId)) {
+    const request = record.pendingPermissions.find((p) => p.id === requestId);
+    if (!resolve || !request) {
       throw new Error(`No pending request ${requestId} on ${id}`);
+    }
+    if (request.kind === "question" && response.behavior === "allow") {
+      // Checked before the request leaves `pendingPermissions`: a bad answer keeps the question open.
+      const answers = questionAnswers(request, response.updatedInput);
+      if (!answers) {
+        throw new AgentInputError(
+          `Answer question ${requestId} with updatedInput: { answers: { <header>: <text> } } for at least one of its headers`,
+        );
+      }
+      response = { ...response, updatedInput: { ...request.input, answers } };
     }
     record.pendingPermissions = record.pendingPermissions.filter((p) => p.id !== requestId);
     this.touch(record);

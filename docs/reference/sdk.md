@@ -330,7 +330,7 @@ What `AgentApi.create` takes.
 | `workspaceId?` | `string` |  |
 | `parentId?` | `string` | The creating agent; such children gate reads by default. |
 | `title?` | `string \| null` |  |
-| `background?` | `boolean` | Background/helper agents stay off the event bus's `agent/*` lifecycle topics. |
+| `background?` | `boolean` | Background/helper agents stay off the event bus's `agent/*` lifecycle topics and get no `ask_user` tool. |
 | `prompt?` | `string` | Sent as the first message once the session is open. |
 | `metadata?` | `Json` | Free-form data (`AgentInfo.metadata`). |
 | `labels?` | `Record<string, string>` | Short string tags (`AgentInfo.labels`). |
@@ -340,7 +340,7 @@ What `AgentApi.create` takes.
 | `systemPromptBase?` | `SystemPromptBase` | Base of the system prompt (default: the `defaultSystemPromptBase` setting). Kept across restarts. |
 | `compaction?` | `boolean` | Pi compaction on or off for this agent (overrides settings). |
 | `gateReads?` | `boolean` | Reads (read/grep/find/ls) also ask permission. Default: on for agents with a parent. |
-| `disabledTools?` | `string[]` | Built-in tools (`bash`, `write`, ...) this agent does not get. Kept across restarts. |
+| `disabledTools?` | `string[]` | Built-in tools (`bash`, `write`, `ask_user`, ...) this agent does not get. Kept across restarts. |
 | `skillPaths?` | `string[]` | Skill directories loaded for this agent's Pi session. Kept across restarts. |
 | `tools?` | `AgentToolDefinition[]` | Extra tools for this agent while this daemon process runs; after a restart, add durable tools in `agent.open.before` instead (functions cannot be saved). |
 | `extensions?` | `ExtensionFactory[]` | Extra Pi extension factories for this agent while this daemon process runs; after a restart, add durable extensions in `agent.open.before` instead. |
@@ -393,6 +393,7 @@ An answer to a `PermissionRequest`.
 | --- | --- | --- |
 | `behavior` | `"allow" \| "deny"` |  |
 | `message?` | `string` | Told to the model when denied. |
+| `updatedInput?` | `Json` | Required to allow a `kind: "question"` request: `{ answers: { [header]: string } }` with at least one of its headers (else the answer is refused and the request stays pending). Unknown headers are dropped and each answer is cut at 10,000 characters; the resolved response carries the request's `input` plus the kept `answers`. Ignored for `kind: "tool"` requests. |
 | `cancelled?` | `boolean` | True when the request was cancelled by abort, timeout, close, archive, delete, or daemon restart. |
 | `reason?` | `string` | Machine-readable cancellation reason when `cancelled` is true (e.g. `"timeout"`, `"aborted"`, `"daemon_restarted"`). |
 | `[key: string]` | `unknown` |  |
@@ -910,7 +911,7 @@ type RouteResponse =
 
 #### `PermissionRequest`
 
-A tool call waiting for the person's allow or deny (`AgentApi.answerPermission`).
+A tool call waiting for the person's answer (`AgentApi.answerPermission`).
 
 Defined in `host/tool-requests.ts`.
 
@@ -918,10 +919,10 @@ Defined in `host/tool-requests.ts`.
 | --- | --- | --- |
 | `id` | `string` | `perm-<n>`; answer with this id. |
 | `provider` | `string` | Always `pi`. |
-| `name` | `string` | Display name of the tool, e.g. `Bash`, `Edit`. |
-| `kind` | `"tool"` |  |
-| `title` | `string` | One line for a prompt, e.g. `Bash: npm test`. |
-| `input` | `Json` | The tool's arguments, normalized (e.g. `{ command }`, `{ file_path }`). |
+| `name` | `string` | Display name of the tool, e.g. `Bash`, `Edit`; `ask_user` for a question. |
+| `kind` | `"tool" \| "question"` | `tool`: allow or deny the call. `question`: the agent asks the person (`input.questions`, each with `question`, `header`, `options`, `multiSelect`, `allowOther`); allow with `updatedInput: { answers: { [header]: string } }`, or deny to dismiss it. |
+| `title` | `string` | One line for a prompt, e.g. `Bash: npm test`; a question's first line (at most 160 characters). |
+| `input` | `Json` | The tool's arguments, normalized (e.g. `{ command }`, `{ file_path }`, `{ questions }`). |
 | `detail` | `Json` | A typed summary for UIs: `{ type: "shell" \| "read" \| "edit" \| ..., ... }`. |
 | `actions` | `Array<{ id: string; label: string; behavior: "allow" \| "deny"; }>` | Extra answer buttons; empty for plain allow/deny. |
 | `metadata?` | `Json` | `source: "plugin"` on a plugin tool's call (`detail.type` is then `"unknown"`). |

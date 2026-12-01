@@ -153,6 +153,7 @@ export const SendBody = z.object({
   images: Images,
 });
 
+/** Extra keys pass through: `updatedInput` (`{ answers }`, to allow a `kind: "question"` request) is checked by the host. */
 export const PermissionBody = z.object({ behavior: z.enum(["allow", "deny"]), message: z.string().optional() }).passthrough();
 
 export const AddPluginBody = z.object({
