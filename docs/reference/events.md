@@ -242,7 +242,7 @@ Also checked: “a webhook needs secret, secretEnv or hmac”.
 | `allowRemote?` | `boolean` |  | Binding `host` to anything but loopback needs this (or PIMON_ALLOW_REMOTE=1 / `--allow-remote`). |
 | `nodeName?` | `string` |  | This daemon's name to peers. Default: the hostname. |
 | `webhookPort?` | `unknown` |  | Port of a separate listener serving only `/hook/*`: `1..65535` (number or digit string); `0`/unset: disabled. |
-| `webhookHost?` | `string` |  | Bind address of the webhook listener. Default `127.0.0.1`. |
+| `webhookHost?` | `string`, non-empty |  | Bind address of the webhook listener. Default `127.0.0.1`. |
 | `thinkingLevel?` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` |  | Default thinking level for agents; `PIMON_THINKING` overrides. |
 | `defaultSystemPrompt?` | `string` |  | Text of the `minimal` prompt base (default: pimon's short prompt). `"pi"`: legacy alias for `defaultSystemPromptBase: "pi"`. |
 | `defaultSystemPromptBase?` | `"minimal" \| "pi" \| "provider" \| "none"` |  | Prompt base for agents that don't set `systemPromptBase`. Default `minimal`. |

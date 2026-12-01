@@ -21,7 +21,7 @@ import {
   violations,
 } from "../support/import-graph.ts";
 
-const CORE = ["daemon", "host", "events", "sdk"];
+const CORE = ["shared", "daemon", "host", "events", "sdk"];
 const HAS_PLUGINS = existsSync(path.join(ROOT, "plugins"));
 const ALL_ROOTS = [...CORE, "plugins", "cli", "test", "soak", "live"].filter((dir) => existsSync(path.join(ROOT, dir)));
 
@@ -31,7 +31,7 @@ const coreViolations = (file: string, text: string) =>
 const pluginViolations = (file: string, text: string) =>
   specifiersIn(file, text).filter((spec) => {
     const t = noExt(targetOf(file, spec));
-    return ["daemon", "host", "events"].some((dir) => inside(t, dir)) || (inside(t, "sdk") && t !== "sdk/plugin");
+    return ["shared", "daemon", "host", "events"].some((dir) => inside(t, dir)) || (inside(t, "sdk") && t !== "sdk/plugin");
   });
 
 const heavyForCli = (t: string) => inside(t, "host") || t.startsWith("@earendil-works/pi-") || t === "zod" || t.startsWith("zod/");

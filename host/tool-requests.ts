@@ -45,12 +45,14 @@ export function permissionRequestOf(id: string, toolName: string, input: Json): 
   const path = str(input.path) ?? str(input.file_path);
   const base = { id, provider: "pi", kind: "tool" as const, actions: [] };
   switch (toolName) {
-    case "bash": {
+    case "bash":
+    case "powershell": {
       const command = str(input.command) ?? "";
+      const name = toolName === "powershell" ? "PowerShell" : "Bash";
       return {
         ...base,
-        name: "Bash",
-        title: `Bash: ${command}`,
+        name,
+        title: `${name}: ${command}`,
         input: { command },
         detail: { type: "shell", command },
       };
@@ -175,11 +177,11 @@ export function realLocation(target: string, links = 0): string {
   return nodePath.join(realLocation(parent, links), nodePath.basename(target));
 }
 
-/** `\\?\C:\x`, `\\.\C:\x` and `\\?\UNC\server\share` name the same files as `C:\x` and `\\server\share`. */
+/** `\\?\C:\x`, `\\.\C:\x`, `\\?\Global\C:\x` and `\\?\UNC\server\share` name the same files as `C:\x` and `\\server\share`. */
 function stripWin32Namespace(value: string): string {
-  const unc = /^[\\/]{2}[?.][\\/]UNC[\\/]/i.exec(value);
+  const unc = /^[\\/]{2}[?.][\\/](?:Global[\\/])?UNC[\\/]/i.exec(value);
   if (unc) return `\\\\${value.slice(unc[0].length)}`;
-  return value.replace(/^[\\/]{2}[?.][\\/]/, "");
+  return value.replace(/^[\\/]{2}[?.][\\/](?:Global[\\/])?/i, "");
 }
 
 /**
@@ -212,15 +214,23 @@ export function deniedLocation(
   recursive = false,
 ): boolean {
   if (protectedDirs.length === 0) return false;
-  const real = (dir: string) => realLocation(nodePath.resolve(dir));
-  const denied = protectedDirs.map(real);
+  let denied: string[];
   let location: string;
   try {
+    denied = protectedDirs.map((dir) => realLocation(nodePath.resolve(dir)));
     location = realLocation(target);
   } catch {
-    return true; // A symlink loop: where it leads is unknown.
+    return true; // A symlink loop: where it leads is unknown (fail closed).
   }
-  if (denied.some((dir) => isInside(location, dir)) && !allowedDirs.map(real).some((dir) => isInside(location, dir))) return true;
+  const allowed: string[] = [];
+  for (const dir of allowedDirs) {
+    try {
+      allowed.push(realLocation(nodePath.resolve(dir)));
+    } catch {
+      // Unresolvable exception dir is ignored rather than opening a bypass or crashing.
+    }
+  }
+  if (denied.some((dir) => isInside(location, dir)) && !allowed.some((dir) => isInside(location, dir))) return true;
   return recursive && denied.some((dir) => isInside(dir, location));
 }
 

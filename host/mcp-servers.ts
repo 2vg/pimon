@@ -50,18 +50,31 @@ function onlyKeys(value: Record<string, unknown>, allowed: string[], where: stri
   }
 }
 
-function stringMap(value: unknown, pattern: RegExp, where: string): Record<string, string> {
+function stringMap(value: unknown, pattern: RegExp, where: string, caseInsensitiveKeys = false): Record<string, string> {
   if (!isPlainObject(value)) throw new Invalid(`${where} must be an object of strings`);
   const keys = Object.keys(value);
   if (keys.length > MAX_ENTRIES) throw new Invalid(`${where} has more than ${MAX_ENTRIES} entries`);
-  return Object.fromEntries(keys.map((key) => [keyName(key, pattern, `${where} key`), text(value[key], `${where}.${key}`)]));
+  const seen = new Set<string>();
+  return Object.fromEntries(
+    keys.map((key) => {
+      const checked = keyName(key, pattern, `${where} key`);
+      if (caseInsensitiveKeys) {
+        const lower = checked.toLowerCase();
+        if (seen.has(lower)) throw new Invalid(`${where} has duplicate header "${lower}"`);
+        seen.add(lower);
+      }
+      return [checked, text(value[key], `${where}.${key}`)];
+    }),
+  );
 }
 
 function server(raw: unknown, where: string): McpServerSpec {
   if (!isPlainObject(raw)) throw new Invalid(`${where} must be an object`);
   if (raw.type === "stdio") {
     onlyKeys(raw, ["type", "command", "args", "env"], where);
-    const spec: McpServerSpec = { type: "stdio", command: text(raw.command, `${where}.command`) };
+    const command = text(raw.command, `${where}.command`);
+    if (!command.trim()) throw new Invalid(`${where}.command must be a non-empty string`);
+    const spec: McpServerSpec = { type: "stdio", command };
     if (raw.args !== undefined) {
       if (!Array.isArray(raw.args) || raw.args.length > MAX_ENTRIES) throw new Invalid(`${where}.args must be a list of at most ${MAX_ENTRIES} strings`);
       if (raw.args.length) spec.args = raw.args.map((arg, i) => text(arg, `${where}.args[${i}]`));
@@ -77,10 +90,13 @@ function server(raw: unknown, where: string): McpServerSpec {
   if (raw.type !== undefined && raw.type !== "http") throw new Invalid(`${where}.type must be "http" or "stdio"`);
   onlyKeys(raw, ["type", "url", "headers"], where);
   const url = text(raw.url, `${where}.url`);
-  if (!URL.canParse(url) || !["http:", "https:"].includes(new URL(url).protocol)) throw new Invalid(`${where}.url must be an http(s) URL`);
+  if (!URL.canParse(url)) throw new Invalid(`${where}.url must be an http(s) URL`);
+  const parsedUrl = new URL(url);
+  if (!["http:", "https:"].includes(parsedUrl.protocol)) throw new Invalid(`${where}.url must be an http(s) URL`);
+  if (parsedUrl.username || parsedUrl.password) throw new Invalid(`${where}.url must not contain embedded credentials (use headers)`);
   const spec: McpServerSpec = { type: "http", url };
   if (raw.headers !== undefined) {
-    const headers = stringMap(raw.headers, HEADER_NAME, `${where}.headers`);
+    const headers = stringMap(raw.headers, HEADER_NAME, `${where}.headers`, true);
     if (Object.keys(headers).length) spec.headers = headers;
   }
   return spec;
@@ -156,12 +172,13 @@ function noting(ctx: unknown, onNote: ((line: string) => void) | undefined): unk
   return Object.create(ctx, {
     ui: {
       get: () => {
-        const ui = (ctx as { ui: { notify: (message: string, type?: string) => void } }).ui;
+        const ui = (ctx as { ui?: { notify?: (message: string, type?: string) => void } }).ui;
+        if (!ui || typeof ui !== "object") return ui;
         return Object.create(ui, {
           notify: {
             value: (message: string, type?: string) => {
               for (const line of redactNotice(message)) onNote(line);
-              ui.notify(message, type);
+              ui.notify?.(message, type);
             },
           },
         });

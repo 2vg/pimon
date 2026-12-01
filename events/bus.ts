@@ -110,10 +110,10 @@ export class EventBus {
     this.dispatching = true;
     try {
       let delivered = 0;
-      for (let event = this.pending.shift(); event; event = this.pending.shift()) {
+      for (let head = 0; head < this.pending.length; head += 1) {
+        const event = this.pending[head]!;
         if (++delivered > MAX_DRAIN_EVENTS) {
-          console.error(`[bus] over ${MAX_DRAIN_EVENTS} events in one drain; dropping ${this.pending.length + 1} (a publish loop?)`);
-          this.pending.length = 0;
+          console.error(`[bus] over ${MAX_DRAIN_EVENTS} events in one drain; dropping ${this.pending.length - head} (a publish loop?)`);
           break;
         }
         // A snapshot: a listener added while dispatching starts with the next event.
@@ -129,6 +129,7 @@ export class EventBus {
           }
         }
       }
+      this.pending.length = 0;
     } finally {
       this.dispatching = false;
     }
@@ -141,8 +142,9 @@ export class EventBus {
   }
 
   recent(pattern = "#", limit = 50): BusEvent[] {
-    if (!Number.isFinite(limit) || limit <= 0) return [];
-    return this.recentEvents.filter((event) => topicMatches(pattern, event.topic)).slice(-limit);
+    const cap = Math.floor(limit);
+    if (!Number.isFinite(limit) || cap <= 0) return [];
+    return this.recentEvents.filter((event) => topicMatches(pattern, event.topic)).slice(-cap);
   }
 
   /** A copy: changing it does not change the stored value. */
@@ -171,13 +173,17 @@ export class EventBus {
     const text = JSON.stringify(value);
     if (JSON.stringify(previous) === text) return;
     const stored = value === undefined ? undefined : structuredClone(value);
-    if (stored === undefined) this.state.delete(key);
-    else {
+    if (stored !== undefined) {
       if (Buffer.byteLength(text) > MAX_STATE_BYTES) throw new Error(`State value for ${key} exceeds ${MAX_STATE_BYTES} bytes`);
       if (previous === undefined && this.state.size >= MAX_STATE_KEYS) throw new Error(`State holds at most ${MAX_STATE_KEYS} keys`);
-      this.state.set(key, stored);
     }
-    this.stateStore.save(Object.fromEntries(this.state));
+    // Persist BEFORE mutating in-memory state so a disk failure leaves memory and disk consistent.
+    const nextState = Object.fromEntries(this.state);
+    if (stored === undefined) delete nextState[key];
+    else nextState[key] = stored;
+    this.stateStore.save(nextState);
+    if (stored === undefined) this.state.delete(key);
+    else this.state.set(key, stored);
     this.publish({
       topic: `state/${key}`,
       source: "state",

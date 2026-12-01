@@ -254,7 +254,8 @@ function renderModule(mod: (typeof MODULES)[number]): string[] {
     out.push(`Re-exported, documented in ${ELSEWHERE[from]}: ${list!.map((e) => `\`${e.name}\``).join(", ")}.`, "");
   }
   for (const e of external) {
-    const pkg = /node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(e.from)?.[1] ?? e.from;
+    const matches = [...e.from.matchAll(/node_modules\/((?:@[^/]+\/)?[^/]+)/g)];
+    const pkg = matches.at(-1)?.[1] ?? e.from;
     const doc = docOf(e.decl.getSourceFile() === sourceFile(mod.file) ? e.decl : (findExportSpecifier(mod.file, e.name) ?? e.decl));
     out.push(`- \`${e.name}\`: re-exported from \`${pkg}\`.${doc ? ` ${doc}` : ""}`);
   }
@@ -347,10 +348,15 @@ function interfaceTable(file: string, name: string): string[] {
   return [`#### \`${name}\``, "", ...(docOf(decl) ? [docOf(decl), ""] : []), ...table(["Field", "Type", "Description"], memberRows(decl.members))];
 }
 
+function propName(name: ts.PropertyName): string {
+  if (ts.isStringLiteral(name) || ts.isNumericLiteral(name) || ts.isIdentifier(name)) return name.text;
+  return name.getText();
+}
+
 function topicsSection(): string[] {
   const map = findDecl("events/catalog.ts", "CoreEventMap", ts.isInterfaceDeclaration);
-  const rows = map.members.filter(ts.isPropertySignature).map((m) => [code(JSON.parse(m.name.getText())), code(printed(m.type)), cell(docOf(m))]);
-  const reserved = findDecl("events/bus-tools.ts", "CORE_RESERVED_TOPICS", ts.isVariableDeclaration);
+  const rows = map.members.filter(ts.isPropertySignature).map((m) => [code(propName(m.name)), code(printed(m.type)), cell(docOf(m))]);
+  const reserved = findDecl("shared/constants.ts", "CORE_RESERVED_TOPICS", ts.isVariableDeclaration);
   return [
     "## Core topics",
     "",
@@ -380,7 +386,7 @@ function hooksSection(): string[] {
   const map = findDecl("sdk/plugin.ts", "HookMap", ts.isInterfaceDeclaration);
   const rows = map.members.filter(ts.isPropertySignature).map((m) => {
     const fn = m.type && ts.isFunctionTypeNode(m.type) ? m.type : fail(`HookMap.${m.name.getText()} is not a function type`);
-    return [code(JSON.parse(m.name.getText())), code(printed(fn.parameters[0]?.type)), code(printed(fn.type)), cell(docOf(m))];
+    return [code(propName(m.name)), code(printed(fn.parameters[0]?.type)), code(printed(fn.type)), cell(docOf(m))];
   });
   return [
     "## Lifecycle hooks",

@@ -5,12 +5,14 @@
 //
 // Built in: `webhook` (POST /hook/<name> with a per-hook secret and/or an HMAC signature of the raw
 // body, e.g. GitHub's `x-hub-signature-256`). Telegram, mail, feeds... are more types on the same contract.
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { CORE_RESERVED_TOPICS } from "../shared/constants.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { readJsonFile } from "../shared/fs.ts";
 import type { EventBus, JsonValue } from "./bus.ts";
-import { CORE_RESERVED_TOPICS } from "./bus-tools.ts";
 
 /** An HTTP request as a route handler sees it. */
 export interface RouteRequest {
@@ -77,11 +79,12 @@ export type SourceConfig = z.output<typeof SourceConfigSchema>;
 
 const MAX_BODY = 64 * 1024;
 
+/** Constant-time secret equality without leaking the secret's byte length via short-circuiting. */
 function sameSecret(given: unknown, expected: string): boolean {
   if (typeof given !== "string" || !given) return false;
-  const a = Buffer.from(given);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
+  const a = createHash("sha256").update(given).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
 }
 
 const HmacSchema = z
@@ -166,7 +169,9 @@ export const webhookSource: SourceType = {
 
 export class SourceHost {
   private readonly types = new Map<string, SourceType>();
-  private readonly running = new Map<string, { stop(): void }>();
+  private readonly running = new Map<string, { stop(): void | Promise<void> }>();
+  private readonly starting = new Set<string>();
+  private stopped = false;
 
   private readonly bus: EventBus;
   private readonly http: RouteRegistrar;
@@ -194,13 +199,14 @@ export class SourceHost {
   /** Starts every enabled source in `<dataDir>/sources.json`; a broken one is reported, not fatal. */
   async loadFile(): Promise<void> {
     const file = path.join(this.dataDir, "sources.json");
-    if (!existsSync(file)) return;
     let list: unknown;
     try {
-      list = (JSON.parse(readFileSync(file, "utf8")) as { sources?: unknown } | null)?.sources ?? [];
+      const raw = readJsonFile(file);
+      if (raw === undefined) return;
+      list = (raw as { sources?: unknown } | null)?.sources ?? [];
       if (!Array.isArray(list)) throw new Error("`sources` must be an array");
     } catch (error) {
-      const message = `sources.json: ${error instanceof Error ? error.message : String(error)}`;
+      const message = `sources.json: ${errorMessage(error)}`;
       this.log(message);
       this.bus.publish({ topic: "source/failed", source: "sources", payload: { key: "sources.json", message } });
       return;
@@ -214,14 +220,19 @@ export class SourceHost {
   /** Starts a source; returns an idempotent stop for it (a no-op when it failed to start). */
   async start(input: SourceConfig): Promise<() => void> {
     const key = `${input?.type}/${input?.name}`;
+    let claimed = false;
     try {
+      if (this.stopped) throw new Error("source host is stopped");
       const config = SourceConfigSchema.parse(input);
       const type = this.types.get(config.type);
       if (!type) throw new Error(`unknown source type ${config.type}`);
-      if (this.running.has(key)) throw new Error(`source ${key} already runs`);
+      if (this.running.has(key) || this.starting.has(key)) throw new Error(`source ${key} already runs`);
+      this.starting.add(key);
+      claimed = true;
       const options = type.options.parse(config.options) as Record<string, unknown>;
       const dataDir = path.join(this.dataDir, "sources", config.type, config.name);
       mkdirSync(dataDir, { recursive: true });
+      let active = true;
       const handle = await type.start({
         name: config.name,
         options,
@@ -229,6 +240,7 @@ export class SourceHost {
         dataDir,
         log: (line) => this.log(`source ${key}: ${line}`),
         publish: (payload, publishOptions = {}) => {
+          if (!active || this.stopped) return;
           this.bus.publish({
             topic: publishOptions.subtopic ? `${key}/${publishOptions.subtopic}` : key,
             source: `source:${key}`,
@@ -237,33 +249,50 @@ export class SourceHost {
           });
         },
       });
-      this.running.set(key, handle);
+      if (this.stopped) {
+        active = false;
+        this.stopOne(key, handle);
+        return () => {};
+      }
+      const wrapped = {
+        stop: () => {
+          active = false;
+          return handle.stop();
+        },
+      };
+      this.running.set(key, wrapped);
       this.bus.publish({ topic: "source/started", source: "sources", payload: { key } });
       return () => {
-        if (this.running.get(key) !== handle) return;
+        if (this.running.get(key) !== wrapped) return;
         this.running.delete(key);
-        this.stopOne(key, handle);
+        this.stopOne(key, wrapped);
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       this.log(`source ${key} failed to start: ${message}`);
       this.bus.publish({ topic: "source/failed", source: "sources", payload: { key, message } });
       return () => {};
+    } finally {
+      if (claimed) this.starting.delete(key);
     }
   }
 
   stop(): void {
+    this.stopped = true;
     const handles = [...this.running];
     this.running.clear();
     for (const [key, handle] of handles) this.stopOne(key, handle);
   }
 
-  /** One failing source must not leave the others running. */
-  private stopOne(key: string, handle: { stop(): void }): void {
+  /** One failing source must not leave the others running; catches both sync throws and async rejections. */
+  private stopOne(key: string, handle: { stop(): void | Promise<void> }): void {
     try {
-      handle.stop();
+      const result = handle.stop() as unknown as PromiseLike<void> | undefined;
+      if (typeof result?.then === "function") {
+        result.then(undefined, (error) => this.log(`source ${key} failed to stop: ${errorMessage(error)}`));
+      }
     } catch (error) {
-      this.log(`source ${key} failed to stop: ${error instanceof Error ? error.message : String(error)}`);
+      this.log(`source ${key} failed to stop: ${errorMessage(error)}`);
     }
   }
 }

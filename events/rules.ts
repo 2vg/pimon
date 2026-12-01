@@ -2,6 +2,7 @@
 // throttle/debounce, and deterministic actions. Only `agent.send` wakes an LLM; everything else is
 // plain code, so an idle rule costs nothing.
 import { z } from "zod";
+import { MAX_TIMER_MS } from "../shared/async.ts";
 import type { BusEvent, EventBus, JsonValue } from "./bus.ts";
 import { isTopicPattern } from "./topic.ts";
 
@@ -106,7 +107,11 @@ export interface Clock {
 
 export const systemClock: Clock = {
   now: () => Date.now(),
-  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  setTimeout: (callback, ms) => {
+    const handle = setTimeout(callback, Math.min(Math.max(0, ms), MAX_TIMER_MS));
+    handle.unref?.();
+    return handle;
+  },
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
@@ -226,7 +231,10 @@ export class RuleEngine {
     }
   }
 
+  private generation = 0;
+
   dispose(): void {
+    this.generation += 1;
     for (const dispose of this.disposers.splice(0)) dispose();
     for (const handle of this.debounces.values()) this.clock.clearTimeout(handle);
     this.debounces.clear();
@@ -246,29 +254,33 @@ export class RuleEngine {
     if (rule.debounceMs) {
       const pending = this.debounces.get(rule.id);
       if (pending !== undefined) this.clock.clearTimeout(pending);
+      const gen = this.generation;
       this.debounces.set(
         rule.id,
         this.clock.setTimeout(() => {
           this.debounces.delete(rule.id);
-          void this.fire(rule, event);
-        }, rule.debounceMs),
+          if (gen === this.generation) void this.fire(rule, event, gen);
+        }, Math.min(rule.debounceMs, MAX_TIMER_MS)),
       );
       return;
     }
-    void this.fire(rule, event);
+    void this.fire(rule, event, this.generation);
   }
 
-  private async fire(rule: Rule, event: BusEvent): Promise<void> {
+  private async fire(rule: Rule, event: BusEvent, gen: number): Promise<void> {
+    if (gen !== this.generation) return;
     const now = this.clock.now();
     const recent = (this.firings.get(rule.id) ?? []).filter((at) => now - at < HOUR_MS);
     if (recent.length >= rule.maxPerHour) {
       this.firings.set(rule.id, recent);
+      this.lastFired.set(rule.id, now);
       this.report("bus/rule/suppressed", rule, event, { reason: "maxPerHour" });
       return;
     }
     this.firings.set(rule.id, [...recent, now]);
     this.lastFired.set(rule.id, now);
     for (const action of rule.do) {
+      if (gen !== this.generation) return;
       try {
         await this.run(rule, action, event);
       } catch (error) {

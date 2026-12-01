@@ -37,6 +37,8 @@ export interface SweepDeps {
   kill(pid: number, signal: NodeJS.Signals): void;
   now(): number;
   selfPid: number;
+  /** Optional process group id of this daemon (auto-read from /proc on Linux when omitted). */
+  selfPgid?: number;
 }
 
 export const realDeps = (): SweepDeps => ({
@@ -161,12 +163,23 @@ function environOf(pid: number): Map<string, string> | null {
 
 /** The pgid field of /proc/<pid>/stat (the comm field may hold spaces and parens). */
 export function parseProcStatPgid(stat: string): number | null {
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return null;
+  const fields = stat.slice(close + 2).split(" ");
   const pgid = Number(fields[2]);
   return Number.isInteger(pgid) ? pgid : null;
 }
 
-function findStaleLinux(homeId: string, currentRun: string, selfPid: number): StaleProcess[] {
+function readLinuxPgid(pid: number): number | null {
+  try {
+    return parseProcStatPgid(readFileSync(`/proc/${pid}/stat`, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function findStaleLinux(homeId: string, currentRun: string, selfPid: number, selfPgid?: number): StaleProcess[] {
+  const ownGroup = selfPgid ?? readLinuxPgid(selfPid);
   const found: StaleProcess[] = [];
   for (const name of readdirSync("/proc")) {
     const pid = Number(name);
@@ -175,13 +188,8 @@ function findStaleLinux(homeId: string, currentRun: string, selfPid: number): St
     if (!env || env.get(HOME_ENV) !== homeId) continue;
     const run = env.get(RUN_ENV);
     if (!run || run === currentRun) continue;
-    let pgid: number | null = null;
-    try {
-      pgid = parseProcStatPgid(readFileSync(`/proc/${pid}/stat`, "utf8"));
-    } catch {
-      continue;
-    }
-    if (pgid === null) continue;
+    const pgid = readLinuxPgid(pid);
+    if (pgid === null || pgid === ownGroup) continue;
     found.push({ pid, pgid, run, agent: env.get(AGENT_ENV) ?? null });
   }
   return found;
@@ -221,16 +229,25 @@ const START_SLACK_MS = 5_000;
 
 /** Registered groups that still have processes, minus the daemon's own group. */
 export function staleGroups(entries: RegistryEntry[], rows: PsRow[], selfPid: number): StaleProcess[] {
-  const selfGroup = rows.find((r) => r.pid === selfPid)?.pgid;
+  const byPgid = new Map<number, PsRow[]>();
+  let selfGroup: number | undefined;
+  for (const row of rows) {
+    if (row.pid === selfPid) selfGroup = row.pgid;
+    let list = byPgid.get(row.pgid);
+    if (!list) {
+      list = [];
+      byPgid.set(row.pgid, list);
+    }
+    list.push(row);
+  }
   const found: StaleProcess[] = [];
   for (const entry of entries) {
     const pgid = entry.pid;
     if (pgid <= 1 || pgid === selfPid || pgid === selfGroup) continue;
-    const members = rows.filter((r) => r.pgid === pgid);
-    if (members.length === 0) continue;
+    const members = byPgid.get(pgid);
+    if (!members || members.length === 0) continue;
     // Pid reuse guard: a live leader must have started with the recorded command; members of a
     // group whose leader exited must all have started after it.
-    // shortcut: a recycled group whose own leader also exited passes; upgrade to a start token if it matters.
     const leader = members.find((r) => r.pid === pgid);
     const ours = leader
       ? Math.abs(leader.startedAt - entry.startedAt) <= START_SLACK_MS
@@ -271,20 +288,29 @@ export function parseWinProcesses(output: string): WinProcess[] {
  * younger than its parent (Windows reuses pids, and parent ids are never updated).
  */
 export function staleTrees(entries: RegistryEntry[], rows: WinProcess[], selfPid: number): StaleProcess[] {
+  const byPid = new Map<number, WinProcess>();
   const children = new Map<number, WinProcess[]>();
-  for (const row of rows) children.set(row.ppid, [...(children.get(row.ppid) ?? []), row]);
+  for (const row of rows) {
+    byPid.set(row.pid, row);
+    let list = children.get(row.ppid);
+    if (!list) {
+      list = [];
+      children.set(row.ppid, list);
+    }
+    list.push(row);
+  }
   // The daemon and its ancestors (an old run's shell may have started this daemon) are never ended,
   // and the walk never descends through them, so the daemon's own children are safe too.
   const protectedPids = new Set<number>();
   for (let pid: number | undefined = selfPid; pid !== undefined && pid > 0 && !protectedPids.has(pid); ) {
     protectedPids.add(pid);
-    pid = rows.find((r) => r.pid === pid)?.ppid;
+    pid = byPid.get(pid)?.ppid;
   }
   const found: StaleProcess[] = [];
   const seen = new Set<number>();
   for (const entry of entries) {
     if (protectedPids.has(entry.pid)) continue;
-    const root = rows.find((r) => r.pid === entry.pid);
+    const root = byPid.get(entry.pid);
     const rootIsOurs = root !== undefined && Math.abs(root.createdAt - entry.startedAt) <= START_SLACK_MS;
     // A live process under the shell's pid that started at another time is someone else's.
     if (root && !rootIsOurs) continue;
@@ -296,8 +322,8 @@ export function staleTrees(entries: RegistryEntry[], rows: WinProcess[], selfPid
     };
     if (root) add(root);
     const queue: Array<{ pid: number; createdAt: number }> = [{ pid: entry.pid, createdAt: root?.createdAt ?? entry.startedAt - START_SLACK_MS }];
-    while (queue.length > 0) {
-      const parent = queue.shift()!;
+    for (let head = 0; head < queue.length; head += 1) {
+      const parent = queue[head]!;
       for (const child of children.get(parent.pid) ?? []) {
         if (child.createdAt < parent.createdAt) continue;
         if (add(child)) queue.push(child);
@@ -319,7 +345,7 @@ export function findStale(
   registryDir?: string,
   deps: SweepDeps = realDeps(),
 ): StaleProcess[] | null {
-  if (deps.platform === "linux") return findStaleLinux(homeId, currentRun, deps.selfPid);
+  if (deps.platform === "linux") return findStaleLinux(homeId, currentRun, deps.selfPid, deps.selfPgid);
   if (!registryDir) return [];
   const entries = readRegistry(registryDir, currentRun);
   if (entries.length === 0) return [];
@@ -360,7 +386,10 @@ export async function endGroups(stale: StaleProcess[], graceMs = 500, deps: Swee
     }
     return [...ended];
   }
-  const groups = [...new Set(stale.map((p) => p.pgid))].filter((pgid) => pgid > 1 && pgid !== deps.selfPid);
+  const ownGroup = deps.selfPgid ?? (deps.platform === "linux" ? readLinuxPgid(deps.selfPid) : null);
+  const groups = [...new Set(stale.map((p) => p.pgid))].filter(
+    (pgid) => pgid > 1 && pgid !== deps.selfPid && pgid !== ownGroup,
+  );
   const signal = (pgid: number, sig: NodeJS.Signals) => {
     try {
       deps.kill(-pgid, sig);
@@ -388,6 +417,6 @@ export async function sweepLeftovers(
   const stale = findStale(homeId, currentRun, registryDir, deps);
   if (stale === null) return null;
   const ended = await endGroups(stale, 500, deps);
-  clearRegistry(registryDir, currentRun);
+  if (stale.length === 0 || ended.length > 0) clearRegistry(registryDir, currentRun);
   return { stale, ended };
 }

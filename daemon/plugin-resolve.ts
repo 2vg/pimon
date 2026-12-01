@@ -88,11 +88,6 @@ function mainCandidates(main: string): string[] {
   return [main, ...(swapped !== main ? [swapped] : []), ...[".ts", ".mts", ".js", ".mjs"].map((ext) => bare + ext), ...DEFAULT_ENTRIES.map((f) => `${bare}/${f}`)];
 }
 
-/**
- * Resolves the entry file of a plugin directory: `pimon-plugin.json` `entry`, then `package.json`
- * `pimon` / `pimon.entry`, then `main`, then the default `plugin.*` / `index.*` files. The entry must
- * stay inside the directory.
- */
 /** Parses a JSON object file; `null`, arrays and other non-objects are a clear error. */
 function readJsonObject(file: string): Record<string, unknown> {
   const value: unknown = JSON.parse(readFileSync(file, "utf8"));
@@ -100,6 +95,11 @@ function readJsonObject(file: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/**
+ * Resolves the entry file of a plugin directory: `pimon-plugin.json` `entry`, then `package.json`
+ * `pimon` / `pimon.entry`, then `main`, then the default `plugin.*` / `index.*` files. The entry must
+ * stay inside the directory.
+ */
 export function resolvePluginDir(dir: string): string {
   const manifest = path.join(dir, "pimon-plugin.json");
   if (existsSync(manifest)) {

@@ -5,11 +5,12 @@
 //
 // The rule file's timers (rules.json `timers`) stay as they are; these add per-agent schedules,
 // one-shot `at`, a late note, and an optional catch-up.
-import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
+import { MAX_TIMER_MS } from "../shared/async.ts";
+import { PimonError } from "../shared/errors.ts";
 import type { BusEvent, EventBus } from "./bus.ts";
-import { parseCron } from "./cron.ts";
-import { writeJsonFile } from "./json-file.ts";
+import { isValidCron, parseCron } from "./cron.ts";
+import { readJsonFile, writeJsonFile } from "./json-file.ts";
 
 const MINUTE = 60_000;
 /** A runaway agent cannot fill the scheduler. */
@@ -38,29 +39,30 @@ export const ScheduleSchema = z
   .refine((s) => [s.cron, s.everyMinutes, s.at].filter((v) => v !== undefined).length === 1, {
     message: "A schedule needs exactly one of cron, everyMinutes or at",
   })
-  .refine((s) => s.cron === undefined || validCron(s.cron), { message: "Invalid cron expression" })
+  .refine((s) => s.cron === undefined || isValidCron(s.cron), { message: "Invalid cron expression" })
   .refine((s) => s.task === undefined || s.owner !== undefined, { message: "Only an agent's schedule can carry a task" });
 
 /** A schedule the caller got wrong (the daemon answers 400). */
-export class ScheduleInputError extends Error {}
+export class ScheduleInputError extends PimonError {
+  constructor(message: string) {
+    super(400, message, "schedule_input_error");
+  }
+}
 
 /** A schedule after parsing (defaults filled in). */
 export type Schedule = z.output<typeof ScheduleSchema>;
 export type ScheduleInput = z.input<typeof ScheduleSchema>;
 
-function validCron(expression: string): boolean {
-  try {
-    parseCron(expression);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 interface State {
   schedules: Schedule[];
   /** Last fire per schedule key, in epoch minutes (cron) or ms (every). */
   last: Record<string, number>;
+}
+
+/** Local wall-clock minute key (`YYYY-M-D H:M`) so DST fall-back does not double-fire the repeated hour. */
+function localMinuteKey(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()} ${d.getHours()}:${d.getMinutes()}`;
 }
 
 export interface Wake {
@@ -75,6 +77,8 @@ export class Scheduler {
   /** The tick in progress; the next one waits for it, so two never interleave. */
   private ticking: Promise<void> = Promise.resolve();
   private readonly crons = new Map<string, (date: Date) => boolean>();
+  /** Last local wall-clock minute fired per cron key (guards DST fall-back within a running process). */
+  private readonly lastLocalMinute = new Map<string, string>();
 
   private readonly file: string;
   private readonly bus: EventBus;
@@ -86,9 +90,12 @@ export class Scheduler {
     this.bus = bus;
     this.wake = wake;
     this.now = now;
-    if (existsSync(file)) {
-      const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<State>;
-      this.state = { schedules: (raw.schedules ?? []).map((s) => ScheduleSchema.parse(s)), last: raw.last ?? {} };
+    const raw = readJsonFile(file) as Partial<State> | undefined;
+    if (raw) {
+      this.state = {
+        schedules: (raw.schedules ?? []).map((s) => ScheduleSchema.parse(s)),
+        last: raw.last && typeof raw.last === "object" && !Array.isArray(raw.last) ? raw.last : {},
+      };
     }
   }
 
@@ -108,14 +115,23 @@ export class Scheduler {
     }
     if (schedule.at && Date.parse(schedule.at) <= this.now()) throw new ScheduleInputError("`at` is in the past");
     const previous = this.state.schedules.find((s) => Scheduler.key(s) === Scheduler.key(schedule));
+    const key = Scheduler.key(schedule);
     this.state.schedules = [...others, schedule];
     // `last` is epoch minutes for cron and ms for intervals: a replaced schedule of another kind starts afresh.
-    if (previous && previous.cron === undefined) delete this.state.last[Scheduler.key(schedule)];
+    const sameKind =
+      previous !== undefined &&
+      Boolean(previous.cron) === Boolean(schedule.cron) &&
+      Boolean(previous.everyMinutes) === Boolean(schedule.everyMinutes) &&
+      Boolean(previous.at) === Boolean(schedule.at);
+    if (previous && !sameKind) {
+      delete this.state.last[key];
+      this.lastLocalMinute.delete(key);
+    }
     // An interval counts from when it was set up.
-    if (schedule.everyMinutes) this.state.last[Scheduler.key(schedule)] = this.now();
+    if (schedule.everyMinutes) this.state.last[key] = this.now();
     // A catch-up cron counts from now (this minute still due), so a first run missed while the daemon is down still replays.
     // Only when unset: re-adding one that already fired this minute must not fire it again.
-    if (schedule.cron && schedule.catchUp) this.state.last[Scheduler.key(schedule)] ??= Math.floor(this.now() / MINUTE) - 1;
+    if (schedule.cron && schedule.catchUp) this.state.last[key] ??= Math.floor(this.now() / MINUTE) - 1;
     this.save();
     this.armNextAt();
     return schedule;
@@ -125,20 +141,42 @@ export class Scheduler {
     const key = Scheduler.key({ id, owner });
     const before = this.state.schedules.length;
     this.state.schedules = this.state.schedules.filter((s) => Scheduler.key(s) !== key);
+    if (this.state.schedules.length === before) return false;
     delete this.state.last[key];
+    this.lastLocalMinute.delete(key);
+    this.pruneCronCache();
     this.save();
-    return this.state.schedules.length !== before;
+    this.armNextAt();
+    return true;
   }
 
-  /** Drops every schedule an agent owns (it was archived). */
+  /** Drops every schedule an agent owns (it was archived) in a single atomic save. */
   removeOwnedBy(owner: string): number {
     const mine = this.state.schedules.filter((s) => s.owner === owner);
-    for (const s of mine) this.remove(s.id, owner);
+    if (mine.length === 0) return 0;
+    const keys = new Set(mine.map((s) => Scheduler.key(s)));
+    this.state.schedules = this.state.schedules.filter((s) => s.owner !== owner);
+    for (const key of keys) {
+      delete this.state.last[key];
+      this.lastLocalMinute.delete(key);
+    }
+    this.pruneCronCache();
+    this.save();
+    this.armNextAt();
     return mine.length;
+  }
+
+  private pruneCronCache(): void {
+    const active = new Set(this.state.schedules.map((s) => s.cron).filter((c): c is string => Boolean(c)));
+    for (const expr of this.crons.keys()) {
+      if (!active.has(expr)) this.crons.delete(expr);
+    }
   }
 
   /** Catch-up first, then a check every 15 seconds (cron has minute resolution). */
   start(intervalMs = 15_000): void {
+    clearInterval(this.timer);
+    clearTimeout(this.atTimer);
     this.running = true;
     this.catchUp();
     this.tickLogged();
@@ -151,16 +189,19 @@ export class Scheduler {
     this.running = false;
     clearInterval(this.timer);
     clearTimeout(this.atTimer);
+    this.timer = undefined;
+    this.atTimer = undefined;
   }
 
   /** One-shot schedules fire on time, not at the next 15-second check. */
   private armNextAt(): void {
     clearTimeout(this.atTimer);
+    this.atTimer = undefined;
     if (!this.running) return;
     const next = Math.min(...this.state.schedules.filter((s) => s.enabled && s.at).map((s) => Date.parse(s.at!)));
     if (!Number.isFinite(next)) return;
     // A timeout cannot exceed about 24 days; one further away is looked at again then.
-    const wait = Math.min(Math.max(0, next - this.now()), 2 ** 31 - 1);
+    const wait = Math.min(Math.max(0, next - this.now()), MAX_TIMER_MS);
     this.atTimer = setTimeout(() => void this.tickLogged().then(() => this.armNextAt()), wait);
     this.atTimer.unref?.();
   }
@@ -193,7 +234,9 @@ export class Scheduler {
     // Saved before anything fires: a crash mid-fire must not replay it on the next start.
     this.save();
     const run = this.ticking.then(async () => {
-      for (const { s, minute } of due) await this.fire(s, minute * MINUTE, true);
+      for (const { s, minute } of due) {
+        await this.fire(s, minute * MINUTE, true);
+      }
     });
     this.ticking = run.catch((error) => console.error("[scheduler] catch-up failed:", error));
   }
@@ -213,14 +256,18 @@ export class Scheduler {
   private async tickOnce(): Promise<void> {
     const now = this.now();
     const nowMinute = Math.floor(now / MINUTE);
+    const wallMinute = localMinuteKey(now);
     let changed = false;
     for (const s of [...this.state.schedules]) {
       if (!s.enabled) continue;
       const key = Scheduler.key(s);
       // Each fire is saved before it runs: a crash mid-fire must not fire it again on restart.
       if (s.cron) {
-        if (this.state.last[key] !== nowMinute && this.match(s.cron)(new Date(now))) {
+        const lastMin = this.state.last[key];
+        const dueMinute = lastMin === undefined || nowMinute > lastMin;
+        if (dueMinute && this.lastLocalMinute.get(key) !== wallMinute && this.match(s.cron)(new Date(now))) {
           this.state.last[key] = nowMinute;
+          this.lastLocalMinute.set(key, wallMinute);
           this.save();
           await this.fire(s, now, false);
         }

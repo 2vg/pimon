@@ -6,18 +6,26 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 
 type Fn = (...args: unknown[]) => unknown;
-const WRAPPED = ["spawn", "spawnSync", "execFile", "execFileSync", "execSync", "fork"] as const;
+const WRAPPED_WITH_ARGS = ["spawn", "spawnSync", "execFile", "execFileSync", "fork"] as const;
+const WRAPPED_NO_ARGS = ["exec", "execSync"] as const;
+const WRAPPED = [...WRAPPED_WITH_ARGS, ...WRAPPED_NO_ARGS] as const;
+const NO_ARGS_SET: ReadonlySet<string> = new Set(WRAPPED_NO_ARGS);
 const installed = new WeakSet<object>();
 
-/** The call's arguments with `windowsHide: true` defaulted into its options (never mutated). */
-export function withWindowsHide(args: readonly unknown[]): unknown[] {
+/**
+ * The call's arguments with `windowsHide: true` defaulted into its options (never mutated).
+ * Set `hasArgsArray` to `false` for `exec` / `execSync`, whose second argument is always options or callback.
+ */
+export function withWindowsHide(args: readonly unknown[], hasArgsArray = true): unknown[] {
   const out = [...args];
-  // Options follow the optional args array; a null/undefined placeholder holds that slot too.
-  const i = Array.isArray(out[1]) || (out[1] == null && out.length > 2) ? 2 : 1;
+  // Options follow the optional args array (for spawn/execFile/fork); a null/undefined placeholder holds that slot too.
+  const i = hasArgsArray && (Array.isArray(out[1]) || (out[1] == null && out.length > 2)) ? 2 : 1;
   const at = out[i];
   if (at == null) out[i] = { windowsHide: true };
   else if (typeof at === "function") out.splice(i, 0, { windowsHide: true });
-  else if (typeof at === "object" && !Array.isArray(at) && (at as Record<string, unknown>).windowsHide === undefined) out[i] = { ...at, windowsHide: true };
+  else if (typeof at === "object" && !Array.isArray(at) && (at as Record<string, unknown>).windowsHide === undefined) {
+    out[i] = { ...at, windowsHide: true };
+  }
   return out;
 }
 
@@ -27,16 +35,19 @@ export function installWindowsHide(cp: Record<string, unknown> = createRequire(i
   installed.add(cp);
   const originals = WRAPPED.filter((name) => typeof cp[name] === "function").map((name) => [name, cp[name] as Fn] as const);
   for (const [name, original] of originals) {
+    const hasArgsArray = !NO_ARGS_SET.has(name);
     const wrapped: Fn = function (this: unknown, ...args) {
-      return original.apply(this, withWindowsHide(args));
+      return original.apply(this, withWindowsHide(args, hasArgsArray));
     };
-    // `promisify(execFile)` resolves `{ stdout, stderr }` through this; it calls the internal execFile.
+    // `promisify(exec)` / `promisify(execFile)` resolve `{ stdout, stderr }` through this.
     const custom = (original as unknown as Record<symbol, Fn | undefined>)[promisify.custom];
-    if (custom) Object.defineProperty(wrapped, promisify.custom, {
+    if (custom) {
+      Object.defineProperty(wrapped, promisify.custom, {
         value: function (this: unknown, ...args: unknown[]) {
-          return custom.apply(this, withWindowsHide(args));
+          return custom.apply(this, withWindowsHide(args, hasArgsArray));
         },
       });
+    }
     cp[name] = wrapped;
   }
   syncBuiltinESMExports();

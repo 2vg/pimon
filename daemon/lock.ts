@@ -3,12 +3,14 @@
 // never sees a half-written lock. Works the same on Linux, macOS and Windows (NTFS hard links); on
 // file systems without hard links (FAT, exFAT) it falls back to an exclusive create.
 import { spawnSync } from "node:child_process";
-import { linkSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 
 export interface LockOwner {
   pid: number;
   startedAt: string;
+  /** Owner process start time (epoch ms) recorded at lock creation, used to detect PID reuse without reboot. */
+  processStartedAt?: number;
 }
 
 /** `process.kill(pid, 0)`: EPERM means it exists (another user's), ESRCH that it is gone. */
@@ -45,7 +47,7 @@ function ownerOf(file: string): LockOwner | null {
 /**
  * When `pid` started (epoch ms, about a second's precision), as the OS reports it; null when it is
  * gone or the OS cannot be asked. Linux: /proc/<pid>/stat (clock ticks since boot, USER_HZ 100);
- * macOS/BSD: `ps -o lstart=`; Windows: Get-Process (slow, ~1 s: only for `stop --force`).
+ * macOS/BSD: `ps -o lstart=`; Windows: Get-Process (slow, ~1 s: only called on lock conflict or `stop --force`).
  */
 export function processStartTime(pid: number): number | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
@@ -53,7 +55,9 @@ export function processStartTime(pid: number): number | null {
     if (process.platform === "linux") {
       const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
       // Field 22; the comm field before it may hold spaces and parens.
-      const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+      const close = stat.lastIndexOf(")");
+      if (close < 0) return null;
+      const ticks = Number(stat.slice(close + 2).split(" ")[19]);
       return Number.isFinite(ticks) ? bootTime() + ticks * 10 : null;
     }
     const [file, args] =
@@ -76,6 +80,10 @@ export function bootTime(): number {
 
 /** Slack for the boot time computed from the uptime (whole seconds, clock adjustments). */
 const BOOT_SLACK_MS = 60_000;
+/** Tolerance between recorded `processStartedAt` and OS-reported process start time (whole seconds, clock skew). */
+const PROCESS_START_SLACK_MS = 10_000;
+/** Abandoned reclaim-guard files older than this are dropped automatically. */
+const RECLAIM_STALE_MS = 10_000;
 
 /** Creates `file` holding `text`, failing with EEXIST if it exists. */
 function createExclusive(tmp: string, file: string, text: string): void {
@@ -87,6 +95,36 @@ function createExclusive(tmp: string, file: string, text: string): void {
     // No hard links here: an exclusive create (a reader may briefly see it empty, which reads as stale).
     writeFileSync(file, text, { flag: "wx" });
   }
+}
+
+/**
+ * Serializes stale-lock removal across concurrent starters using a short-lived exclusive guard file,
+ * so two starters racing to replace the same stale lock cannot delete each other's fresh lock.
+ */
+function withReclaimGuard<T>(file: string, fn: () => T): T | undefined {
+  const guard = `${file}.reclaim`;
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      writeFileSync(guard, String(process.pid), { flag: "wx" });
+      try {
+        return fn();
+      } finally {
+        rmSync(guard, { force: true, maxRetries: 3, retryDelay: 25 });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(guard).mtimeMs > RECLAIM_STALE_MS) {
+          rmSync(guard, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 export class LockHeldError extends Error {
@@ -103,14 +141,20 @@ export class LockHeldError extends Error {
 /**
  * Takes the lock or throws `LockHeldError`. A lock whose owner is gone (or whose content is not a
  * lock) is stale and replaced. So is a lock naming this very pid (in a container the daemon is often
- * pid 1 again) and one taken before the machine last booted (its pid may now be someone else's).
+ * pid 1 again), one taken before the machine last booted, or one whose recorded `processStartedAt`
+ * does not match the current process running under that pid (PID reuse without reboot).
  */
 export function acquireLock(
   file: string,
   alive: (pid: number) => boolean = isAlive,
   bootedAt: number = bootTime(),
+  startTimeOf: (pid: number) => number | null = processStartTime,
 ): { release(): void } {
-  const mine: LockOwner = { pid: process.pid, startedAt: new Date().toISOString() };
+  const mine: LockOwner = {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    processStartedAt: Math.round(Date.now() - process.uptime() * 1000),
+  };
   const text = JSON.stringify(mine);
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, text);
@@ -120,26 +164,44 @@ export function acquireLock(
         createExclusive(tmp, file, text);
         break;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 2) throw error;
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 3) throw error;
       }
       const owner = ownerOf(file);
-      const beforeBoot = Date.parse(owner?.startedAt ?? "") < bootedAt - BOOT_SLACK_MS;
-      if (owner && owner.pid !== process.pid && !beforeBoot && alive(owner.pid)) throw new LockHeldError(file, owner);
-      // shortcut: two daemons replacing the same stale lock at the same instant can both win; the
-      // port bind that follows still stops the second. Upgrade to rename-and-verify if that matters.
-      rmSync(file, { force: true });
+      if (isLockHeld(owner, alive, bootedAt, startTimeOf)) throw new LockHeldError(file, owner!);
+      // Re-verify inside the reclaim guard so a concurrent starter that already acquired the lock is never unlinked.
+      withReclaimGuard(file, () => {
+        const current = ownerOf(file);
+        if (isLockHeld(current, alive, bootedAt, startTimeOf)) throw new LockHeldError(file, current!);
+        rmSync(file, { force: true, maxRetries: 3, retryDelay: 25 });
+      });
     }
   } finally {
-    rmSync(tmp, { force: true });
+    rmSync(tmp, { force: true, maxRetries: 3, retryDelay: 25 });
   }
   return {
     release() {
       // Only our own: never remove a lock a later daemon took over.
       try {
-        if (readFileSync(file, "utf8") === text) rmSync(file, { force: true });
+        if (readFileSync(file, "utf8") === text) rmSync(file, { force: true, maxRetries: 3, retryDelay: 50 });
       } catch {
         // Already gone.
       }
     },
   };
+}
+
+function isLockHeld(
+  owner: LockOwner | null,
+  alive: (pid: number) => boolean,
+  bootedAt: number,
+  startTimeOf: (pid: number) => number | null,
+): boolean {
+  if (!owner || owner.pid === process.pid) return false;
+  const beforeBoot = Date.parse(owner.startedAt ?? "") < bootedAt - BOOT_SLACK_MS;
+  if (beforeBoot || !alive(owner.pid)) return false;
+  if (typeof owner.processStartedAt === "number" && Number.isFinite(owner.processStartedAt)) {
+    const actual = startTimeOf(owner.pid);
+    if (actual !== null && Math.abs(actual - owner.processStartedAt) > PROCESS_START_SLACK_MS) return false;
+  }
+  return true;
 }

@@ -73,14 +73,22 @@ export class EventLog {
     } catch {
       return;
     }
+    let needsNewline = false;
     try {
       const size = fstatSync(fd).size;
       const last = Buffer.alloc(1);
-      if (size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) appendFileSync(file, "\n");
+      if (size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) needsNewline = true;
     } catch (error) {
-      console.error("[events] could not end a torn event log line:", error);
+      console.error("[events] could not inspect event log tail:", error);
     } finally {
       closeSync(fd);
+    }
+    if (needsNewline) {
+      try {
+        appendFileSync(file, "\n");
+      } catch (error) {
+        console.error("[events] could not end a torn event log line:", error);
+      }
     }
   }
 
@@ -100,14 +108,15 @@ export class EventLog {
   /** Matching events, oldest first, at most `limit` (the newest ones). Reads newest first and stops once it has them. */
   query({ topic, since = 0, limit = 200 }: EventQuery = {}): BusEvent[] {
     if (!Number.isFinite(limit) || limit <= 0) return [];
-    const sinceDay = new Date(since).toISOString().slice(0, 10);
+    const safeSince = Number.isFinite(since) && since >= 0 && !Number.isNaN(new Date(since).getTime()) ? since : 0;
+    const sinceDay = new Date(safeSince).toISOString().slice(0, 10);
     const out: BusEvent[] = [];
     for (const name of this.dayFiles().reverse()) {
       if (name.slice(0, 10) < sinceDay) break;
       const events = this.readDay(name);
       for (let index = events.length - 1; index >= 0; index -= 1) {
         const event = events[index]!;
-        if (event.timestamp < since) continue;
+        if (event.timestamp < safeSince) continue;
         if (topic && !topicMatches(topic, event.topic)) continue;
         out.push(event);
         if (out.length >= limit) return out.reverse();
@@ -119,23 +128,24 @@ export class EventLog {
   /**
    * The matching events logged after the event `id` (an SSE `Last-Event-ID`), oldest first, at most
    * `limit` (the newest ones; `truncated` says older ones were left out). Only the last `days` day
-   * files are searched, newest first, holding at most `limit` events at a time; null when `id` is
-   * not among them (or `limit`/`days` allow no search).
+   * files are searched, newest first; null when `id` is not among them (or `limit`/`days` allow no search).
    */
   sinceId(
     id: string,
     { topic, limit = 1000, days = 7 }: { topic?: string; limit?: number; days?: number } = {},
   ): { events: BusEvent[]; truncated: boolean } | null {
-    if (days <= 0 || !Number.isFinite(limit) || limit <= 0) return null;
+    if (!Number.isFinite(days) || days <= 0 || !Number.isFinite(limit) || limit <= 0) return null;
+    const dayCap = Math.max(1, Math.ceil(days));
+    const eventCap = Math.max(1, Math.ceil(limit));
     let later: BusEvent[] = [];
     let truncated = false;
-    for (const name of this.dayFiles().slice(-days).reverse()) {
+    for (const name of this.dayFiles().slice(-dayCap).reverse()) {
       const events = this.readDay(name);
       const at = events.findIndex((event) => event.id === id);
       const tail = (at >= 0 ? events.slice(at + 1) : events).filter((event) => !topic || topicMatches(topic, event.topic));
       const merged = [...tail, ...later];
-      if (merged.length > limit) truncated = true;
-      later = merged.slice(-limit);
+      if (merged.length > eventCap) truncated = true;
+      later = merged.slice(-eventCap);
       if (at >= 0) return { events: later, truncated };
     }
     return null;
@@ -158,7 +168,7 @@ export class EventLog {
         // A line torn by a crash mid-append; the rest of the log is still good.
         continue;
       }
-      if (typeof event?.timestamp !== "number" || typeof event.topic !== "string") continue;
+      if (typeof event?.id !== "string" || typeof event.timestamp !== "number" || typeof event.topic !== "string") continue;
       out.push(event);
     }
     return out;

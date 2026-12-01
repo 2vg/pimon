@@ -4,6 +4,7 @@
 //
 // Plugins import only this file. Core (daemon/, host/, events/, sdk/) knows nothing about any
 // plugin: prompts, tools, UI and workflows all come from plugins.
+// Note: `// -------- <section>` headings below drive `scripts/gen-docs.ts` when generating `docs/reference/sdk.md`.
 import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { z } from "zod";
 
@@ -413,6 +414,10 @@ export interface PermissionResponse {
   behavior: "allow" | "deny";
   /** Told to the model when denied. */
   message?: string;
+  /** True when the request was cancelled by abort, timeout, close, archive, delete, or daemon restart. */
+  cancelled?: boolean;
+  /** Machine-readable cancellation reason when `cancelled` is true (e.g. `"timeout"`, `"aborted"`, `"daemon_restarted"`). */
+  reason?: string;
   [key: string]: unknown;
 }
 
@@ -710,7 +715,7 @@ export interface HookApi {
 
 /** Passed to an RPC handler. */
 export interface RpcContext {
-  /** Aborted when the daemon stops. */
+  /** Aborted when the owning plugin stops/reloads or the daemon stops. */
   signal: AbortSignal;
 }
 
@@ -719,7 +724,7 @@ export interface RpcApi {
   /** Dotted lowercase names (`chat.state`); callable at `POST /rpc/<name>` with the daemon token. */
   handle(name: string, handler: (input: unknown, ctx: RpcContext) => unknown): () => void;
   /** Calls any plugin's handler in process; throws for an unknown name. */
-  call(name: string, input?: unknown): Promise<unknown>;
+  call<T = unknown>(name: string, input?: unknown): Promise<T>;
 }
 
 // ---------------------------------------------------------------- events
@@ -764,7 +769,7 @@ export interface EventApi {
   /** Plugins publish with trust `internal` unless they say otherwise. */
   publish(input: PublishInput): BusEvent;
   /** Calls `listener` for each matching event, causes before effects; returns the unsubscribe. */
-  subscribe(pattern: string, listener: (event: BusEvent) => void): () => void;
+  subscribe(pattern: string, listener: (event: BusEvent) => void | Promise<void>): () => void;
   /** The last `limit` (default 50) matching events of the in-memory ring (500 events). */
   recent(pattern?: string, limit?: number): BusEvent[];
   /** Shared key/value state, saved to disk; keys cannot contain `+` or `#`. */
@@ -854,7 +859,7 @@ export interface PeerApi {
   /** Remote agent operations proxied to the given peer daemon. */
   agents(name: string): PeerAgentProxy;
   /** Calls a plugin RPC on the given peer daemon. */
-  rpc(name: string, method: string, input?: unknown): Promise<unknown>;
+  rpc<T = unknown>(name: string, method: string, input?: unknown): Promise<T>;
   /** Publishes an event onto the given peer daemon's bus. */
   publish(name: string, topic: string, payload?: JsonValue): Promise<BusEvent>;
 }

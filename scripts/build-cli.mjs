@@ -1,6 +1,6 @@
 // Bundles cli/pimon.ts into dist/pimon-cli.mjs so `pimon` starts without tsx. cli/bin.mjs runs the
-// bundle only while it is newer than every input listed in dist/pimon-cli.meta.json.
-import { rmSync, writeFileSync } from "node:fs";
+// bundle only while every recorded input still matches its exact mtime and size.
+import { rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { build } from "esbuild";
 
@@ -20,5 +20,11 @@ const result = await build({
   metafile: true,
   logLevel: "warning",
 });
-writeFileSync(meta, `${JSON.stringify({ inputs: Object.keys(result.metafile.inputs) }, null, 2)}\n`);
-console.log(`built dist/pimon-cli.mjs (${Object.keys(result.metafile.inputs).length} inputs)`);
+const inputs = Object.keys(result.metafile.inputs);
+const tracked = [...new Set([...inputs, "scripts/build-cli.mjs"])];
+const entries = tracked.map((file) => {
+  const st = statSync(path.join(root, file));
+  return { file, mtimeMs: st.mtimeMs, size: st.size };
+});
+writeFileSync(meta, `${JSON.stringify({ inputs, entries }, null, 2)}\n`);
+console.log(`built dist/pimon-cli.mjs (${inputs.length} inputs)`);

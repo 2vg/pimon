@@ -1,12 +1,12 @@
 // Daemon-to-daemon federation: manages remote pimon peers, proxies agent/model/RPC calls,
 // aggregates federation views, and optionally bridges remote EventBus topics into the local bus
 // under `peer/<name>/<topic>` (with loop prevention and Last-Event-ID reconnection).
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import type { EventLayer } from "../events/index.ts";
 import type { PiAgentHost } from "../host/pi-agent-host.ts";
+import { isLoopbackHost } from "../sdk/client-node.ts";
 import {
   PimonClient,
   type AddPeerInput,
@@ -28,6 +28,10 @@ import type {
   SendOptions,
   UpdateAgentInput,
 } from "../sdk/plugin.ts";
+import { sleep } from "../shared/async.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { stripBom, writeAtomicJson } from "../shared/fs.ts";
+import { toModelInfo } from "./model-info.ts";
 
 const PEER_NAME = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
 
@@ -75,10 +79,7 @@ export interface PeerManagerOptions {
 }
 
 function atomicWriteJson(file: string, value: unknown, mode?: number): void {
-  mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
-  renameSync(tmp, file);
+  writeAtomicJson(file, value, { mode, fsync: true });
 }
 
 function resolvePeerToken(peer: StoredPeer): string {
@@ -126,7 +127,7 @@ export class PeerManager {
   private load(): void {
     const loaded: StoredPeer[] = [];
     if (existsSync(this.peersFile)) {
-      const parsed = PeersFileSchema.parse(JSON.parse(readFileSync(this.peersFile, "utf8")));
+      const parsed = PeersFileSchema.parse(JSON.parse(stripBom(readFileSync(this.peersFile, "utf8"))));
       loaded.push(...parsed.peers);
     }
     if (Array.isArray(this.options.initialPeers)) {
@@ -144,8 +145,7 @@ export class PeerManager {
   /** The bearer token crosses the network in clear over `http:` to anything but this machine. */
   private warnIfPlainRemote(config: StoredPeer): void {
     const url = new URL(config.url);
-    const host = url.hostname.replace(/^\[|\]$/g, "");
-    if (url.protocol === "http:" && !["127.0.0.1", "::1", "localhost"].includes(host)) {
+    if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
       this.log(`warning: peer ${config.name} uses plain http to ${url.host}: its token travels unencrypted; use https, a VPN or an SSH tunnel`);
     }
   }
@@ -193,6 +193,9 @@ export class PeerManager {
         const client = this.client(state.config.name);
         for await (const frame of client.events.stream({ topic, lastEventId, signal })) {
           backoffMs = 500;
+          state.status = "online";
+          state.error = undefined;
+          state.lastCheckedAt = new Date().toISOString();
           if (frame.type === "gap") {
             this.log(`peer ${state.config.name} event bridge gap (${topic}): ${frame.reason}`);
             continue;
@@ -217,20 +220,13 @@ export class PeerManager {
         }
       } catch (error) {
         if (signal.aborted || this.stopped) break;
-        const msg = error instanceof Error ? error.message : String(error);
+        const msg = errorMessage(error);
         state.status = "offline";
         state.error = msg;
         this.log(`peer ${state.config.name} bridge (${topic}) disconnected: ${msg}`);
       }
       if (signal.aborted || this.stopped) break;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, backoffMs);
-        timer.unref?.();
-        signal.addEventListener("abort", () => {
-          clearTimeout(timer);
-          resolve();
-        }, { once: true });
-      });
+      await sleep(backoffMs, signal, { unref: true });
       backoffMs = Math.min(backoffMs * 2, 15_000);
     }
   }
@@ -342,11 +338,15 @@ export class PeerManager {
             const client = getClient();
             for await (const event of client.agents.stream({ agentId: options?.agentId, signal: controller.signal })) {
               if (controller.signal.aborted) break;
-              listener(event);
+              try {
+                listener(event);
+              } catch (error) {
+                this.log(`peer ${name} agent event listener failed: ${errorMessage(error)}`);
+              }
             }
           } catch (error) {
             // An abort is the subscriber leaving; anything else ends the subscription and is logged.
-            if (!controller.signal.aborted) this.log(`peer ${name} agent subscription ended: ${error instanceof Error ? error.message : String(error)}`);
+            if (!controller.signal.aborted) this.log(`peer ${name} agent subscription ended: ${errorMessage(error)}`);
           }
         })();
         return () => controller.abort();
@@ -359,17 +359,23 @@ export class PeerManager {
     const all = Boolean(options?.includeArchived);
     const agents: FederatedAgent[] = this.options.host.list({ includeArchived: all }).map((agent) => ({ peer: "local", agent }));
     const errors: Record<string, string> = {};
+    const aggTimeout = Math.min(this.timeoutMs, 5_000);
 
     const enabled = [...this.states.values()].filter((s) => s.config.enabled);
     await Promise.all(
       enabled.map(async (state) => {
         try {
-          const remote = await this.client(state.config.name).agents.list({ includeArchived: all });
+          const client = new PimonClient({
+            baseUrl: state.config.url,
+            token: resolvePeerToken(state.config),
+            timeoutMs: aggTimeout,
+          });
+          const remote = await client.agents.list({ includeArchived: all });
           state.status = "online";
           state.error = undefined;
           for (const agent of remote) agents.push({ peer: state.config.name, agent });
         } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
+          const msg = errorMessage(error);
           state.status = "offline";
           state.error = msg;
           errors[state.config.name] = msg;
@@ -383,29 +389,26 @@ export class PeerManager {
   async federationModels(provider?: string): Promise<FederationModelsResult> {
     const models: FederatedModel[] = this.options.host.modelRuntime.getModels(provider).map((m) => ({
       peer: "local",
-      model: {
-        provider: m.provider,
-        id: m.id,
-        ref: `${m.provider}/${m.id}`,
-        name: m.name ?? m.id,
-        reasoning: Boolean(m.reasoning),
-        ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
-        ...(m.maxTokens !== undefined ? { maxTokens: m.maxTokens } : {}),
-        thinkingLevels: getSupportedThinkingLevels(m),
-      },
+      model: toModelInfo(m),
     }));
     const errors: Record<string, string> = {};
+    const aggTimeout = Math.min(this.timeoutMs, 5_000);
 
     const enabled = [...this.states.values()].filter((s) => s.config.enabled);
     await Promise.all(
       enabled.map(async (state) => {
         try {
-          const remote = await this.client(state.config.name).models(provider);
+          const client = new PimonClient({
+            baseUrl: state.config.url,
+            token: resolvePeerToken(state.config),
+            timeoutMs: aggTimeout,
+          });
+          const remote = await client.models(provider);
           state.status = "online";
           state.error = undefined;
           for (const model of remote) models.push({ peer: state.config.name, model });
         } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
+          const msg = errorMessage(error);
           state.status = "offline";
           state.error = msg;
           errors[state.config.name] = msg;

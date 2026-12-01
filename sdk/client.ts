@@ -194,6 +194,7 @@ export async function* parseSseStream(body: ReadableStream<Uint8Array>, signal?:
   let id: string | undefined;
   let event: string | undefined;
   let dataLines: string[] = [];
+  let doneReading = false;
 
   const onAbort = () => {
     void reader.cancel().catch(() => {});
@@ -204,12 +205,16 @@ export async function* parseSseStream(body: ReadableStream<Uint8Array>, signal?:
     while (true) {
       if (signal?.aborted) break;
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        doneReading = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
-      let nl = buffer.indexOf("\n");
+      let offset = 0;
+      let nl = buffer.indexOf("\n", offset);
       while (nl >= 0) {
-        let line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
+        let line = buffer.slice(offset, nl);
+        offset = nl + 1;
         if (line.endsWith("\r")) line = line.slice(0, -1);
 
         if (line === "") {
@@ -230,12 +235,18 @@ export async function* parseSseStream(body: ReadableStream<Uint8Array>, signal?:
           else if (field === "event") event = val;
           else if (field === "id") id = val;
         }
-        nl = buffer.indexOf("\n");
+        nl = buffer.indexOf("\n", offset);
       }
+      if (offset > 0) buffer = buffer.slice(offset);
     }
     // A frame without its terminating blank line was cut off mid-write: dropped, never half-parsed.
   } finally {
     signal?.removeEventListener("abort", onAbort);
+    // Cancel the underlying stream when the consumer exits early (`break` / `return` / pre-aborted signal)
+    // so HTTP sockets and server-side SSE subscriptions never leak.
+    if (!doneReading) {
+      await reader.cancel().catch(() => {});
+    }
     try {
       reader.releaseLock();
     } catch {
@@ -299,7 +310,8 @@ export class PimonClient {
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<T> {
     const controller = new AbortController();
-    const timeout = options?.timeoutMs ?? this.timeoutMs;
+    const rawTimeout = options?.timeoutMs ?? this.timeoutMs;
+    const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, 2_147_483_647) : 0;
     const timer = timeout > 0 ? setTimeout(() => controller.abort(new Error(`Request timed out after ${timeout}ms`)), timeout) : undefined;
     const outer = options?.signal;
     const onOuterAbort = () => controller.abort(outer!.reason);
@@ -359,10 +371,21 @@ export class PimonClient {
       headers,
       signal: options?.signal,
     });
-    if (!res.ok || !res.body) {
+    if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new PimonClientError(res.status, text || `SSE failed with HTTP ${res.status}`);
+      let parsed: unknown;
+      try {
+        parsed = text ? JSON.parse(text) : undefined;
+      } catch {
+        parsed = text;
+      }
+      const message =
+        parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
+          ? (parsed as { error: string }).error
+          : text || `SSE failed with HTTP ${res.status}`;
+      throw new PimonClientError(res.status, message, parsed);
     }
+    if (!res.body) throw new Error("SSE response had no body");
     yield* parseSseStream(res.body, options?.signal);
   }
 
@@ -494,8 +517,15 @@ export class PimonClient {
         since: options?.since,
       })}`;
       for await (const { frame, value } of this.jsonFrames(pathname, { signal: options?.signal, lastEventId: options?.lastEventId })) {
-        if (frame.event === "gap") yield { type: "gap", reason: (value as { reason: "unknown-id" | "truncated" }).reason };
-        else yield { type: "bus", id: frame.id, event: value as BusEvent };
+        if (frame.event === "gap") {
+          const reason =
+            value && typeof value === "object" && "reason" in value
+              ? (value as { reason: "unknown-id" | "truncated" }).reason
+              : "truncated";
+          yield { type: "gap", reason };
+        } else {
+          yield { type: "bus", id: frame.id, event: value as BusEvent };
+        }
       }
     }.bind(this),
   };
@@ -507,7 +537,8 @@ export class PimonClient {
       for await (const frame of this.streamSse("/events", { signal: options?.signal })) {
         let line: string;
         try {
-          line = JSON.parse(frame.data) as string;
+          const parsed = JSON.parse(frame.data);
+          line = typeof parsed === "string" ? parsed : frame.data;
         } catch {
           line = frame.data; // a raw line is still a log line
         }

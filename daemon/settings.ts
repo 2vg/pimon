@@ -4,8 +4,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { SYSTEM_PROMPT_BASES } from "../sdk/plugin.ts";
+import { THINKING_LEVELS } from "../shared/constants.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { stripBom } from "../shared/fs.ts";
 
-export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export { THINKING_LEVELS };
 export const ThinkingLevelSchema = z.enum(THINKING_LEVELS);
 
 const msSetting = z.number().int().min(0);
@@ -44,7 +47,7 @@ export const SettingsSchema = z
     /** Port of a separate listener serving only `/hook/*`: `1..65535` (number or digit string); `0`/unset: disabled. */
     webhookPort: z.unknown().optional(),
     /** Bind address of the webhook listener. Default `127.0.0.1`. */
-    webhookHost: z.string().optional(),
+    webhookHost: z.string().trim().min(1).optional(),
     /** Default thinking level for agents; `PIMON_THINKING` overrides. */
     thinkingLevel: ThinkingLevelSchema.optional(),
     /** Text of the `minimal` prompt base (default: pimon's short prompt). `"pi"`: legacy alias for `defaultSystemPromptBase: "pi"`. */
@@ -83,9 +86,9 @@ export function readSettings(file: string): Settings {
   if (!existsSync(file)) return {};
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(file, "utf8"));
+    raw = JSON.parse(stripBom(readFileSync(file, "utf8")));
   } catch (error) {
-    throw new Error(`${file} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${file} is not valid JSON: ${errorMessage(error)}`);
   }
   const parsed = SettingsSchema.safeParse(raw);
   if (!parsed.success) {

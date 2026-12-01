@@ -2,12 +2,11 @@
 // and started with a `PluginContext` (sdk/plugin.ts) built over the host, event layer, and peer
 // manager. Plugins are named by path, `file:` URL, or package; per-plugin lifecycle, dynamic
 // add/enable/disable/remove, and hot reload (ESM cache-busted re-import).
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { type Api, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import type { EventLayer } from "../events/index.ts";
@@ -19,7 +18,6 @@ import {
   PLUGIN_API_VERSION,
   PLUGIN_SDK_VERSION,
   type DaemonNodeInfo,
-  type ModelInfo,
   type ModelsApi,
   type PeerApi,
   type PimonProviderOptions,
@@ -31,10 +29,15 @@ import {
   type RpcContext,
   type SystemPromptBase,
 } from "../sdk/plugin.ts";
+import { KeyedMutex } from "../shared/async.ts";
+import { RESERVED_PLUGIN_ROUTE_SEGMENTS, WINDOWS_RESERVED } from "../shared/constants.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { stripBom, writeAtomicJson } from "../shared/fs.ts";
+import { toModelInfo } from "./model-info.ts";
 import { NOOP_PEER_API } from "./peers.ts";
 import { NAME, resolvePluginFile } from "./plugin-resolve.ts";
 
-export { resolvePluginFile };
+export { resolvePluginFile, toModelInfo };
 
 const PluginEntrySchema = z.union([
   z.string().min(1),
@@ -48,12 +51,8 @@ export const PluginList = z.array(PluginEntrySchema).default([]);
 export type PluginEntry = z.input<typeof PluginEntrySchema>;
 export type NormalizedPluginEntry = { module: string; options: Record<string, unknown>; enabled: boolean };
 
-/** Names Windows refuses as file names (the plugin's data directory), with or without an extension. */
-const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/;
 const RPC_NAME = /^[a-z][a-z0-9._-]*$/;
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
-/** `/plugins/<name>/<these>` are the daemon's own plugin controls; a plugin route there would shadow them. */
-const RESERVED_ROUTE_SEGMENTS = new Set(["enable", "disable", "reload"]);
 
 const NO_HTTP: RouteRegistrar = {
   route() {
@@ -94,24 +93,25 @@ export function compareSemver(a: string, b: string): number {
 export function resolveExceptions(dataDir: string, entries: unknown): string[] {
   if (entries === undefined) return [];
   if (!Array.isArray(entries)) throw new Error("protectedExceptions must be an array of paths");
-  const root = realLocation(path.resolve(dataDir));
-  return entries.map((entry) => {
+  const baseResolved = path.resolve(dataDir);
+  const root = realLocation(baseResolved);
+  // Validate every entry BEFORE creating any directories so a later invalid entry leaves no stray dirs.
+  const validated = entries.map((entry) => {
     if (typeof entry !== "string" || !entry.trim()) throw new Error(`protectedExceptions: bad path ${JSON.stringify(entry)}`);
     const resolved = path.resolve(dataDir, entry);
-    // A strict subdirectory: the whole data directory (`.`) would expose the plugin's own state.
-    // Real location, through symlinks, as the file tools check it.
     if (
       path.isAbsolute(entry) ||
-      resolved === path.resolve(dataDir) ||
-      !isInside(resolved, path.resolve(dataDir)) ||
+      resolved === baseResolved ||
+      !isInside(resolved, baseResolved) ||
       !isInside(realLocation(resolved), root) ||
       realLocation(resolved) === root
     ) {
       throw new Error(`protectedExceptions: ${entry} is outside the plugin's data directory`);
     }
-    mkdirSync(resolved, { recursive: true });
     return resolved;
   });
+  for (const dir of validated) mkdirSync(dir, { recursive: true });
+  return validated;
 }
 
 /** A plugin route's path, checked to stay under `/plugins/<name>/`. */
@@ -122,7 +122,7 @@ export function pluginRoutePath(pluginName: string, pathname: string): string {
   const base = `/plugins/${pluginName}`;
   const full = path.posix.normalize(`${base}/${segments.join("/")}`);
   if (segments.length === 0 || !full.startsWith(`${base}/`)) throw new Error(`plugin ${pluginName}: bad route path ${JSON.stringify(pathname)}`);
-  if (segments.length === 1 && RESERVED_ROUTE_SEGMENTS.has(segments[0]!)) {
+  if (segments.length === 1 && RESERVED_PLUGIN_ROUTE_SEGMENTS.has(segments[0]!)) {
     throw new Error(`plugin ${pluginName}: route path ${JSON.stringify(pathname)} is reserved for the daemon's plugin controls`);
   }
   return full;
@@ -151,21 +151,27 @@ function checkPlugin(value: unknown, where: string): PimonPlugin {
   return plugin as PimonPlugin;
 }
 
-export function toModelInfo(model: Model<Api>): ModelInfo {
-  return {
-    provider: model.provider,
-    id: model.id,
-    ref: `${model.provider}/${model.id}`,
-    name: model.name ?? model.id,
-    reasoning: Boolean(model.reasoning),
-    ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
-    ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
-    ...(model.input ? { input: [...model.input] } : {}),
-    thinkingLevels: getSupportedThinkingLevels(model),
-  };
-}
-
 type StreamFnLike = (model: unknown, context: unknown, options?: Record<string, unknown>) => unknown;
+
+/**
+ * Proxies a provider object so only `stream` and `streamSimple` are wrapped while preserving
+ * private fields (`#field`), mutable instance state, and bound methods on the original instance.
+ */
+function wrapProviderStream<T extends Record<string, unknown>>(
+  provider: T,
+  wrap: (fn: StreamFnLike) => StreamFnLike,
+): T {
+  const wrappedStream = typeof provider.stream === "function" ? wrap(provider.stream as StreamFnLike) : undefined;
+  const wrappedSimple = typeof provider.streamSimple === "function" ? wrap(provider.streamSimple as StreamFnLike) : undefined;
+  return new Proxy(provider, {
+    get(target, prop, receiver) {
+      if (prop === "stream" && wrappedStream) return wrappedStream;
+      if (prop === "streamSimple" && wrappedSimple) return wrappedSimple;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
 
 /**
  * Wraps a native Pi provider's `stream` / `streamSimple` so each call sees the agent's `cwd`:
@@ -178,7 +184,7 @@ export function withSessionCwd<T extends Record<string, unknown>>(
   provider: T,
   resolveCwd: (sessionId: string | undefined) => string | undefined,
 ): T {
-  const wrap = (fn: StreamFnLike): StreamFnLike =>
+  return wrapProviderStream(provider, (fn) =>
     function wrappedStream(model, context, options) {
       const explicitCwd = typeof options?.cwd === "string" && options.cwd ? options.cwd : undefined;
       const sessionId = typeof options?.sessionId === "string" ? options.sessionId : undefined;
@@ -192,15 +198,8 @@ export function withSessionCwd<T extends Record<string, unknown>>(
       } finally {
         process.cwd = origCwd;
       }
-    };
-
-  const out = Object.create(
-    Object.getPrototypeOf(provider),
-    Object.getOwnPropertyDescriptors(provider),
-  ) as Record<string, unknown>;
-  if (typeof provider.stream === "function") out.stream = wrap(provider.stream as StreamFnLike);
-  if (typeof provider.streamSimple === "function") out.streamSimple = wrap(provider.streamSimple as StreamFnLike);
-  return out as T;
+    },
+  );
 }
 
 /**
@@ -212,7 +211,7 @@ export function withSessionPromptBase<T extends Record<string, unknown>>(
   provider: T,
   resolveBase: (sessionId: string | undefined) => SystemPromptBase | undefined,
 ): T {
-  const wrap = (fn: StreamFnLike): StreamFnLike =>
+  return wrapProviderStream(provider, (fn) =>
     function wrappedStream(model, context, options) {
       const sessionId = typeof options?.sessionId === "string" ? options.sessionId : undefined;
       const systemPromptBase = resolveBase(sessionId);
@@ -220,15 +219,8 @@ export function withSessionPromptBase<T extends Record<string, unknown>>(
       const prev = options?.pimon && typeof options.pimon === "object" ? (options.pimon as PimonProviderOptions) : undefined;
       const pimon = { ...prev, systemPromptBase };
       return fn.call(provider, model, context, { ...options, pimon });
-    };
-
-  const out = Object.create(
-    Object.getPrototypeOf(provider),
-    Object.getOwnPropertyDescriptors(provider),
-  ) as Record<string, unknown>;
-  if (typeof provider.stream === "function") out.stream = wrap(provider.stream as StreamFnLike);
-  if (typeof provider.streamSimple === "function") out.streamSimple = wrap(provider.streamSimple as StreamFnLike);
-  return out as T;
+    },
+  );
 }
 
 function createModelsApi(
@@ -336,31 +328,36 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
   const node: DaemonNodeInfo = options.node ?? { id: "local", name: os.hostname() };
   const controller = new AbortController();
   const agents = createAgentApi(host);
-  const handlers = new Map<string, (input: unknown, ctx: RpcContext) => unknown>();
+  const handlers = new Map<string, { fn: (input: unknown, ctx: RpcContext) => unknown; signal: AbortSignal }>();
   const started: StartedPlugin[] = [];
+  const lifecycleMutex = new KeyedMutex();
+
+  function registerRpc(name: string, handler: (input: unknown, ctx: RpcContext) => unknown, signal: AbortSignal): () => void {
+    if (!RPC_NAME.test(name)) throw new Error(`Bad RPC name: ${name}`);
+    if (handlers.has(name)) throw new Error(`RPC ${name} is taken`);
+    const entry = { fn: handler, signal };
+    handlers.set(name, entry);
+    return () => {
+      if (handlers.get(name) === entry) handlers.delete(name);
+    };
+  }
 
   const rpc: RpcApi = {
-    handle(name, handler) {
-      if (!RPC_NAME.test(name)) throw new Error(`Bad RPC name: ${name}`);
-      if (handlers.has(name)) throw new Error(`RPC ${name} is taken`);
-      handlers.set(name, handler);
-      return () => {
-        if (handlers.get(name) === handler) handlers.delete(name);
-      };
-    },
-    async call(name, input) {
-      const handler = handlers.get(name);
-      if (!handler) throw new Error(`No RPC ${name}`);
-      return handler(input ?? {}, { signal: controller.signal });
+    handle: (name, handler) => registerRpc(name, handler, controller.signal),
+    async call<T = unknown>(name: string, input?: unknown): Promise<T> {
+      const entry = handlers.get(name);
+      if (!entry) throw new Error(`No RPC ${name}`);
+      return (await entry.fn(input ?? {}, { signal: entry.signal })) as T;
     },
   };
 
-  async function start(
+  async function startUnlocked(
     plugin: PimonPlugin,
     pluginOptions: Record<string, unknown> = {},
     meta?: { spec?: string; reloads?: number },
   ): Promise<void> {
     checkPlugin(plugin, "plugin");
+    if (controller.signal.aborted) throw new Error("plugin runtime is stopped");
     if (started.some((s) => s.name === plugin.name)) throw new Error(`plugin ${plugin.name} is loaded twice`);
     const dataDir = path.join(options.pluginsDir, plugin.name);
     mkdirSync(dataDir, { recursive: true });
@@ -371,10 +368,10 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
     else controller.signal.addEventListener("abort", onDaemonAbort, { once: true });
 
     // Everything the plugin registers through `ctx`, undone if its start fails (and after its stop).
-    const disposers: Array<() => void> = [() => controller.signal.removeEventListener("abort", onDaemonAbort)];
+    // Stored in a Set so manual disposals prune immediately instead of leaking across long runs.
+    const disposers = new Set<() => void>([() => controller.signal.removeEventListener("abort", onDaemonAbort)]);
     let disposed = false;
     const track = (dispose: () => unknown): (() => void) => {
-      // Registered after the plugin was torn down (an async `sources.start` resolving late): undo it now.
       if (disposed) {
         dispose();
         return () => {};
@@ -383,18 +380,21 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
       const once = () => {
         if (done) return;
         done = true;
+        disposers.delete(once);
         dispose();
       };
-      disposers.push(once);
+      disposers.add(once);
       return once;
     };
     const dispose = () => {
       disposed = true;
-      for (const d of disposers.splice(0).reverse()) {
+      const list = [...disposers].reverse();
+      disposers.clear();
+      for (const d of list) {
         try {
           d();
         } catch (error) {
-          log(`plugin ${plugin.name} cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+          log(`plugin ${plugin.name} cleanup failed: ${errorMessage(error)}`);
         }
       }
     };
@@ -407,7 +407,7 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
         track,
       ),
       hooks: { on: (name, handler) => track(host.addHook(name, handler as (payload: unknown) => unknown)) },
-      rpc: { handle: (name, handler) => track(rpc.handle(name, handler)), call: rpc.call },
+      rpc: { handle: (name, handler) => track(registerRpc(name, handler, pluginAbort.signal)), call: rpc.call },
       events: {
         ...events.api,
         subscribe: (pattern, listener) => track(events.api.subscribe(pattern, listener)),
@@ -449,6 +449,17 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
       dispose();
       throw error;
     }
+    if (controller.signal.aborted) {
+      pluginAbort.abort();
+      try {
+        await handle.stop?.();
+      } catch (stopErr) {
+        log(`plugin ${plugin.name} failed to stop during shutdown rollback: ${errorMessage(stopErr)}`);
+      } finally {
+        dispose();
+      }
+      throw new Error("plugin runtime stopped while plugin was starting");
+    }
     try {
       const exceptions = resolveExceptions(dataDir, handle.protectedExceptions);
       if (exceptions.length > 0) track(host.addProtectedExceptions(exceptions));
@@ -456,6 +467,8 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
       pluginAbort.abort();
       try {
         await handle.stop?.();
+      } catch (stopErr) {
+        log(`plugin ${plugin.name} failed to stop during rollback: ${errorMessage(stopErr)}`);
       } finally {
         dispose();
       }
@@ -476,7 +489,7 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
     });
   }
 
-  async function stopOne(name: string): Promise<boolean> {
+  async function stopOneUnlocked(name: string): Promise<boolean> {
     const idx = started.findIndex((s) => s.name === name);
     if (idx < 0) return false;
     const [entry] = started.splice(idx, 1);
@@ -484,10 +497,23 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
     try {
       await entry!.handle.stop?.();
     } catch (error) {
-      log(`plugin ${name} failed to stop: ${error instanceof Error ? error.message : String(error)}`);
+      log(`plugin ${name} failed to stop: ${errorMessage(error)}`);
     }
     entry!.dispose();
     return true;
+  }
+
+  async function start(
+    plugin: PimonPlugin,
+    pluginOptions: Record<string, unknown> = {},
+    meta?: { spec?: string; reloads?: number },
+  ): Promise<void> {
+    checkPlugin(plugin, "plugin");
+    return lifecycleMutex.run(plugin.name, () => startUnlocked(plugin, pluginOptions, meta));
+  }
+
+  async function stopOne(name: string): Promise<boolean> {
+    return lifecycleMutex.run(name, () => stopOneUnlocked(name));
   }
 
   async function reloadOne(
@@ -496,20 +522,22 @@ export function createPluginRuntime(options: PluginRuntimeOptions) {
     pluginOptions?: Record<string, unknown>,
     spec?: string,
   ): Promise<RunningPluginInfo> {
-    const existing = started.find((s) => s.name === name);
-    const nextOptions = pluginOptions ?? existing?.options ?? {};
-    const nextSpec = spec ?? existing?.spec;
-    const prevReloads = existing?.reloads ?? 0;
+    return lifecycleMutex.run(name, async () => {
+      const existing = started.find((s) => s.name === name);
+      const nextOptions = pluginOptions ?? existing?.options ?? {};
+      const nextSpec = spec ?? existing?.spec;
+      const prevReloads = existing?.reloads ?? 0;
 
-    // Import & validate the new module BEFORE stopping the running one so syntax/version errors
-    // leave the currently running plugin intact.
-    const nextPlugin = await loader();
-    if (nextPlugin.name !== name) {
-      throw new Error(`Reloaded module exports plugin "${nextPlugin.name}", expected "${name}"`);
-    }
-    if (existing) await stopOne(name);
-    await start(nextPlugin, nextOptions, { spec: nextSpec, reloads: prevReloads + 1 });
-    return list().find((p) => p.name === name)!;
+      // Import & validate the new module BEFORE stopping the running one so syntax/version errors
+      // leave the currently running plugin intact.
+      const nextPlugin = await loader();
+      if (nextPlugin.name !== name) {
+        throw new Error(`Reloaded module exports plugin "${nextPlugin.name}", expected "${name}"`);
+      }
+      if (existing) await stopOneUnlocked(name);
+      await startUnlocked(nextPlugin, nextOptions, { spec: nextSpec, reloads: prevReloads + 1 });
+      return list().find((p) => p.name === name)!;
+    });
   }
 
   async function stop(): Promise<void> {
@@ -629,14 +657,11 @@ function normalizeEntry(entry: PluginEntry): NormalizedPluginEntry {
 
 function readSettingsFile(settingsFile: string): Record<string, unknown> {
   if (!existsSync(settingsFile)) return {};
-  return JSON.parse(readFileSync(settingsFile, "utf8")) as Record<string, unknown>;
+  return JSON.parse(stripBom(readFileSync(settingsFile, "utf8"))) as Record<string, unknown>;
 }
 
 function writeSettingsFile(settingsFile: string, settings: Record<string, unknown>): void {
-  mkdirSync(path.dirname(settingsFile), { recursive: true });
-  const tmp = `${settingsFile}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`);
-  renameSync(tmp, settingsFile);
+  writeAtomicJson(settingsFile, settings, { fsync: true });
 }
 
 export interface PluginManagerOptions {

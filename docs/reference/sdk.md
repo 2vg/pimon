@@ -393,6 +393,8 @@ An answer to a `PermissionRequest`.
 | --- | --- | --- |
 | `behavior` | `"allow" \| "deny"` |  |
 | `message?` | `string` | Told to the model when denied. |
+| `cancelled?` | `boolean` | True when the request was cancelled by abort, timeout, close, archive, delete, or daemon restart. |
+| `reason?` | `string` | Machine-readable cancellation reason when `cancelled` is true (e.g. `"timeout"`, `"aborted"`, `"daemon_restarted"`). |
 | `[key: string]` | `unknown` |  |
 
 #### `TimelineEntry`
@@ -660,7 +662,7 @@ Passed to an RPC handler.
 
 | Member | Type | Description |
 | --- | --- | --- |
-| `signal` | `AbortSignal` | Aborted when the daemon stops. |
+| `signal` | `AbortSignal` | Aborted when the owning plugin stops/reloads or the daemon stops. |
 
 #### `RpcApi`
 
@@ -669,7 +671,7 @@ Passed to an RPC handler.
 | Member | Type | Description |
 | --- | --- | --- |
 | `handle(name: string, handler: (input: unknown, ctx: RpcContext) => unknown)` | `() => void` | Dotted lowercase names (`chat.state`); callable at `POST /rpc/<name>` with the daemon token. |
-| `call(name: string, input?: unknown)` | `Promise<unknown>` | Calls any plugin's handler in process; throws for an unknown name. |
+| `call<T = unknown>(name: string, input?: unknown)` | `Promise<T>` | Calls any plugin's handler in process; throws for an unknown name. |
 
 ### Events
 
@@ -706,7 +708,7 @@ What `scheduler.add` takes (mirrors `ScheduleSchema` in events/scheduler.ts). Ex
 | Member | Type | Description |
 | --- | --- | --- |
 | `publish(input: PublishInput)` | `BusEvent` | Plugins publish with trust `internal` unless they say otherwise. |
-| `subscribe(pattern: string, listener: (event: BusEvent) => void)` | `() => void` | Calls `listener` for each matching event, causes before effects; returns the unsubscribe. |
+| `subscribe(pattern: string, listener: (event: BusEvent) => void \| Promise<void>)` | `() => void` | Calls `listener` for each matching event, causes before effects; returns the unsubscribe. |
 | `recent(pattern?: string, limit?: number)` | `BusEvent[]` | The last `limit` (default 50) matching events of the in-memory ring (500 events). |
 | `state` | `{ get(key: string): JsonValue \| undefined; set(key: string, value: JsonValue \| undefined): void; }` | Shared key/value state, saved to disk; keys cannot contain `+` or `#`. |
 | `ancestry(agentId: string)` | `Ancestry \| null` | The rule wake-up an agent is acting under, so what it publishes keeps the chain and hop. |
@@ -765,7 +767,7 @@ A configured remote daemon and what the last check saw.
 | `ping(name: string)` | `Promise<PeerInfo>` | Actively checks a peer's `/node` and `/health` endpoints and updates its status. |
 | `models(name: string, provider?: string)` | `Promise<ModelInfo[]>` | Lists models available on the given peer daemon. |
 | `agents(name: string)` | `PeerAgentProxy` | Remote agent operations proxied to the given peer daemon. |
-| `rpc(name: string, method: string, input?: unknown)` | `Promise<unknown>` | Calls a plugin RPC on the given peer daemon. |
+| `rpc<T = unknown>(name: string, method: string, input?: unknown)` | `Promise<T>` | Calls a plugin RPC on the given peer daemon. |
 | `publish(name: string, topic: string, payload?: JsonValue)` | `Promise<BusEvent>` | Publishes an event onto the given peer daemon's bus. |
 
 ### Shared types

@@ -1,8 +1,9 @@
 // Timers are an event source like any other: each one publishes `timer/<id>` and rules
 // decide what happens. Nothing here wakes an agent by itself.
 import { z } from "zod";
+import { MAX_TIMER_MS } from "../shared/async.ts";
 import type { EventBus } from "./bus.ts";
-import { parseCron } from "./cron.ts";
+import { isValidCron, parseCron } from "./cron.ts";
 import { type Clock, systemClock } from "./rules.ts";
 
 export const TimerSchema = z
@@ -24,18 +25,7 @@ export const TimerSchema = z
 
 export type Timer = z.output<typeof TimerSchema>;
 
-function isValidCron(expression: string): boolean {
-  try {
-    parseCron(expression);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 const MINUTE_MS = 60_000;
-/** setTimeout's 32-bit cap; a longer delay would fire after 1 ms. */
-const MAX_TIMER_MS = 2_147_483_647;
 
 // shortcut: no catch-up; a cron minute missed while the daemon was down does not fire later.
 // Persist the last fire per timer if missed runs start to matter.

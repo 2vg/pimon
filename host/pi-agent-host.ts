@@ -4,11 +4,9 @@
 // Permission requests come from Pi's `tool_call` hook, so every tool call can reach
 // `agent.permission.before`. Plugins never see this class: they get `createAgentApi(host)` (the
 // SDK's `AgentApi`) and lifecycle hooks (sdk/plugin.ts).
-
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Model } from "@earendil-works/pi-ai/compat";
 import {
@@ -18,7 +16,6 @@ import {
   createBashToolDefinition,
   DefaultResourceLoader,
   type ExtensionAPI,
-  formatSkillsForPrompt,
   type ExtensionFactory,
   type ModelRuntime,
   SessionManager,
@@ -49,11 +46,38 @@ import {
   type TurnOutcome,
   type UpdateAgentInput,
 } from "../sdk/plugin.ts";
-import { checkMcpServers, mcpExtension, type McpServers } from "./mcp-servers.ts";
+import { KeyedMutex, MAX_TIMER_MS } from "../shared/async.ts";
+import { THINKING_LEVEL_SET } from "../shared/constants.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { mcpExtension, type McpServers } from "./mcp-servers.ts";
 import { AGENT_ENV, HOME_ENV, prepareRegistry, RUN_ENV, sweepLeftovers, tagCommand } from "./process-sweep.ts";
 import {
+  AgentConflictError,
+  AgentInputError,
+  authHint,
+  checkCwd,
+  DEFAULT_MINIMAL_SYSTEM_PROMPT,
+  deepMerge,
+  disposeSession,
+  isPromptBase,
+  mcpServersOf,
+  removeUnreferencedSessionFile,
+  replaceModeSkills,
+  textOf,
+} from "./session-helpers.ts";
+import {
+  type AgentRecord,
+  flushHostState,
+  type Interrupted,
+  type JournalEntry,
+  loadHostState,
+  type OrphanedPermission,
+  type OutboxEntry,
+  prepareStateDirs,
+  writeAtomic,
+} from "./state-store.ts";
+import {
   guardedFileTools,
-  isInside,
   type Json,
   type PermissionRequest,
   permissionRequestOf,
@@ -61,122 +85,64 @@ import {
   READ_ONLY_BUILTINS,
   timelineToolItem,
 } from "./tool-requests.ts";
+import { Semaphore, TurnSlotTracker } from "./turn-scheduler.ts";
+
+export type { AgentRecord, ModeId, ThinkingLevel };
+export { AgentConflictError, AgentInputError, authHint, DEFAULT_MINIMAL_SYSTEM_PROMPT, deepMerge, Semaphore, writeAtomic };
 
 const LOG_LIMIT = 5_000;
 const TIMELINE_LIMIT = 200;
 const SAVE_DELAY_MS = 50;
-/** After a failed background save. */
-const SAVE_RETRY_MS = 1000;
-/** How long `delete` waits for an aborted run to settle before removing its session file. */
+/** Retry interval after a failed background save. */
+const SAVE_RETRY_MS = 1_000;
+/** How long `delete` / `reset` waits for an aborted run to settle before removing its session file. */
 const DELETE_DRAIN_MS = 2_000;
+/** How long `shutdown` waits for in-flight session opens before exiting. */
+const SHUTDOWN_OPEN_DRAIN_MS = 3_000;
 /** Pi's built-in tool names: a plugin tool by one of these would replace the guarded builtin. */
 const BUILTIN_TOOLS: ReadonlySet<string> = new Set(["read", "write", "edit", "bash", "grep", "find", "ls", "powershell"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** How often a long-running host drops archived agents past the retention. */
+/** How often a long-running host drops archived agents past retention. */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
-/** setTimeout's largest delay; a longer one fires after 1ms. */
-const MAX_TIMER_MS = 2_147_483_647;
-
-export type { ModeId, ThinkingLevel };
-
-export interface AgentRecord {
-  id: string;
-  provider: string;
-  model: string | null;
-  cwd: string;
-  workspaceId: string | null;
-  parentId: string | null;
-  status: "initializing" | "running" | "idle" | "closed";
-  title: string | null;
-  background?: boolean;
-  labels: Record<string, string>;
-  metadata: Json;
-  pendingPermissions: PermissionRequest[];
-  archivedAt: string | null;
-  activeTurn: { turnId: string; startedAt: string } | null;
-  currentModeId: string | null;
-  /**
-   * Messages sent but not yet seen in the transcript (Pi keeps steer/follow-up queues in memory).
-   * Written before delivery, dropped once the message shows up; re-sent after a crash.
-   */
-  outbox?: Array<{ id: string; text: string; images?: ImageAttachment[] }>;
-  /** The creator's thinking level; applied when it names a Pi level. */
-  thinkingOptionId: string | null;
-  options: Json | null;
-  /** Session settings the creator chose (`CreateAgentInput`), kept across restarts. */
-  systemPrompt?: { mode: "replace" | "append"; text: string };
-  systemPromptBase?: SystemPromptBase;
-  compaction?: boolean;
-  gateReads?: boolean;
-  /** Built-in tools this agent does not get (`CreateAgentInput.disabledTools`). */
-  disabledTools?: string[];
-  /** Skill directories loaded for this agent's Pi session (`CreateAgentInput.skillPaths`). */
-  skillPaths?: string[];
-  createdAt: string;
-  updatedAt: string;
-  sessionFile: string | null;
-}
+/**
+ * Hooks delivered at least once: kept on disk until every handler succeeds, re-fired after a crash
+ * (or a handler error) with `{ deliveryId, redelivered }` added to the payload.
+ */
+const DURABLE_HOOKS: ReadonlySet<string> = new Set(["agent.turn.after", "agent.archive.after"]);
+/** Deliveries of one durable hook before it is dropped (a handler that always throws). */
+const MAX_DELIVERIES = 5;
 
 type Hook = (payload: any) => unknown;
+type CloseReason = "closed" | "archived" | "deleted";
 
 interface Live {
   session: AgentSession;
   unsubscribe: () => void;
   /** Answers for this agent's pending requests, by request id. */
   waiting: Map<string, (response: Json) => void>;
-  /** Extensions bound (declared MCP servers): they get `session_shutdown` before the dispose. */
+  /** Extensions bound (declared MCP servers): they get `session_shutdown` before dispose. */
   bound?: boolean;
-}
-
-/** Ends a bound session's extension lifecycle (closes its MCP connections), then disposes it. */
-async function disposeSession(session: AgentSession, bound: boolean): Promise<void> {
-  if (bound) {
-    // Bounded: a stuck server must not hang reload, archive, delete or shutdown.
-    const shutdown = Promise.resolve(session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" })).catch(() => undefined);
-    const timer = new AbortController();
-    try {
-      await Promise.race([shutdown, delay(5_000, undefined, { ref: false, signal: timer.signal }).catch(() => undefined)]);
-    } finally {
-      timer.abort();
-    }
-  }
-  session.dispose();
 }
 
 interface Waiter {
   resolve: () => void;
 }
 
-/** Minimal, harness-neutral default system prompt (omits Pi's verbose `<docs>`/`<tools>` boilerplate). */
-export const DEFAULT_MINIMAL_SYSTEM_PROMPT =
-  "You are a helpful coding assistant. Use the available tools to inspect files, run commands, and make accurate changes. Be concise and show file paths clearly when working with files.";
-
-function isPromptBase(value: unknown): value is SystemPromptBase {
-  return (SYSTEM_PROMPT_BASES as readonly unknown[]).includes(value);
+interface QueuedPrompt {
+  text: string;
+  images?: ImageAttachment[];
+  outboxId?: string;
 }
 
-/**
- * `<skills>` for a `replace` prompt, which skips Pi's sections: the session's skills, with Pi's own
- * rule for the tool that reads them (none without `read`/`bash`). Empty when there are none.
- */
-function replaceModeSkills(options: {
-  selectedTools: string[];
-  hiddenTools: string[];
-  skills: Parameters<typeof formatSkillsForPrompt>[0];
-}): string {
-  const declared = options.selectedTools.filter((name) => !options.hiddenTools.includes(name));
-  const readers = ["read", "bash"] as const;
-  const reader =
-    readers.find((tool) => declared.includes(tool)) ??
-    (readers.some((tool) => options.selectedTools.includes(tool)) ? "indirect" : undefined);
-  const text = reader && options.skills.length > 0 ? formatSkillsForPrompt(options.skills, reader).trim() : "";
-  return text ? `<skills>\n${text}\n</skills>` : "";
+interface DispatchedOutbox {
+  text: string;
+  ids: string[];
 }
 
 export interface PiAgentHostOptions {
   dataDir: string;
   modelRuntime: ModelRuntime;
-  /** `<piProvider>/<modelId>` (the part after `pi/`) to a Pi model. */
+  /** `<provider>/<modelId>` to a Pi model. */
   resolveModel(providerModel: string): Model<string>;
   /**
    * Base system prompt for agents without a `replace` prompt. Default: `DEFAULT_MINIMAL_SYSTEM_PROMPT`
@@ -211,22 +177,21 @@ export interface PiAgentHostOptions {
   protectedExceptions?: string[];
   /**
    * Fail-fast cap on delegated agents (ones with a parent) that are not archived: creating one more
-   * throws, so the delegating tool reports it at once instead of queueing (the improvement plan's
-   * choice). Unset: no cap.
+   * throws immediately instead of queueing. Unset: no cap.
    */
   maxActiveChildren?: number;
   /**
    * Cap on turns running at once. Further turns wait their turn. A turn blocked on
-   * a permission request gives its slot up until answered, so a full cap never keeps a boss from
+   * a permission request gives its slot up until answered, so a full cap never keeps a parent from
    * running the turn that answers. Unset: no cap.
    */
   maxRunningTurns?: number;
   /** Close a session idle this long (no run, no pending request); it reopens on the next send. 0: never. */
   idleCloseMs?: number;
   /**
-   * A turn the daemon died in: `fail` ends it as failed, with
-   * what it was waiting on; `resume` sends the agent a message to pick up where it stopped, so a
-   * tool call that waited on approval asks again.
+   * A turn the daemon died in: `fail` ends it as failed, with what it was waiting on; `resume`
+   * sends the agent a message to pick up where it stopped, so a tool call that waited on approval
+   * asks again.
    */
   onInterrupted?: "fail" | "resume";
   /**
@@ -240,87 +205,8 @@ export interface PiAgentHostOptions {
   permissionTimeoutMs?: number;
 }
 
-const THINKING_LEVELS: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-
-/**
- * Hooks delivered at least once: kept on disk until every handler succeeded, re-fired after a crash
- * (or a handler error) with `{ deliveryId, redelivered }` added to the payload.
- */
-const DURABLE_HOOKS: ReadonlySet<string> = new Set(["agent.turn.after", "agent.archive.after"]);
-/** Deliveries of one durable hook before it is dropped (a handler that always throws). */
-const MAX_DELIVERIES = 5;
-
-interface JournalEntry {
-  id: string;
-  name: string;
-  payload: unknown;
-  /** Deliveries started so far (absent in journals written before it existed: 1). */
-  attempts?: number;
-}
-
-interface Interrupted {
-  id: string;
-  turnId: string | null;
-  waitingOn: string[];
-}
-
 function now(): string {
   return new Date().toISOString();
-}
-
-function textOf(message: unknown): string {
-  const content = (message as { content?: unknown })?.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((part): part is { type: "text"; text: string } => part?.type === "text")
-    .map((part) => part.text)
-    .join("\n");
-}
-
-/** A caller's mistake (bad input, not a host failure): the HTTP API answers it with 400. */
-export class AgentInputError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "AgentInputError";
-  }
-}
-
-/** A change the agent's current state does not allow (e.g. while a turn runs): the HTTP API answers 409. */
-export class AgentConflictError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "AgentConflictError";
-  }
-}
-
-/** Sanitized `mcpServers`, or an `AgentInputError`. */
-function mcpServersOf(value: unknown): McpServers {
-  const checked = checkMcpServers(value);
-  if (typeof checked === "string") throw new AgentInputError(checked);
-  return checked;
-}
-
-/** An absolute path to an existing directory, or an `AgentInputError`. */
-function checkCwd(cwd: string): void {
-  if (typeof cwd !== "string" || !path.isAbsolute(cwd)) throw new AgentInputError(`cwd must be an absolute path: ${JSON.stringify(cwd)}`);
-  let dir = false;
-  try {
-    dir = statSync(cwd).isDirectory();
-  } catch {
-    // Missing or unreadable: reported below.
-  }
-  if (!dir) throw new AgentInputError(`cwd is not an existing directory: ${cwd}`);
-}
-
-/**
- * Pi's auth errors point at its TUI's `/login`, which pimon does not have: the same message with
- * pimon's ways to add credentials instead.
- */
-export function authHint(message: string): string {
-  if (!/\/login\b/.test(message)) return message;
-  const head = message.split(/\s*(?:Use \/login|Run '\/login)/)[0]!.trim();
-  return `${head} Set the provider's API key in the daemon's environment (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY) or store credentials in $PIMON_HOME/auth.json, then restart the daemon and send again.`;
 }
 
 export class PiAgentHost {
@@ -331,6 +217,8 @@ export class PiAgentHost {
   private readonly opening = new Map<string, Promise<Live>>();
   /** Set at shutdown: durable hooks are journaled but not delivered; the next start delivers them. */
   private hooksHeld = false;
+  /** Set at shutdown: prevents newly completing opens from registering sessions after close. */
+  private shuttingDown = false;
   /** Working directory of each open Pi session, keyed by Pi `sessionId`. */
   private readonly sessionCwds = new Map<string, string>();
   private readonly sessionPromptBases = new Map<string, SystemPromptBase>();
@@ -346,30 +234,33 @@ export class PiAgentHost {
   private readonly workspaces = new Map<string, string>();
   /** Hook deliveries in progress. */
   private readonly inflight = new Set<Promise<unknown>>();
-  /** Agent runs in progress (a run blocked on approval may last indefinitely). */
-  private readonly runs = new Set<Promise<unknown>>();
   private readonly idleWaiters = new Map<string, Waiter[]>();
   private nextId = 1;
   private nextTurn = 1;
   private nextRequest = 1;
-  private readonly signal = new AbortController().signal;
+  private nextJournal = 1;
+  private readonly shutdownAbort = new AbortController();
   readonly log: string[] = [];
   private readonly logListeners = new Set<(line: string) => void>();
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
+  private retrySaveTimer: ReturnType<typeof setTimeout> | undefined;
   private journal: JournalEntry[] = [];
-  private nextJournal = 1;
   private interrupted: Interrupted[] = [];
+  private orphanedPermissions: OrphanedPermission[] = [];
   private readonly lastActive = new Map<string, number>();
   private idleSweep: ReturnType<typeof setInterval> | undefined;
   private pruneTimer: ReturnType<typeof setInterval> | undefined;
-  private readonly slots: Semaphore | null;
-  /** Agents holding a turn slot. */
-  private readonly holding = new Set<string>();
-  private readonly sendLocks = new Map<string, Promise<unknown>>();
+  private readonly slots: TurnSlotTracker;
+  /** Per-agent lifecycle/send serialization. */
+  private readonly agentMutex = new KeyedMutex();
   /** Each agent's run in progress (until its prompt settles). */
   private readonly activeRuns = new Map<string, Promise<unknown>>();
-  /** Messages for agents waiting on a slot; they start as one prompt when it comes. */
-  private readonly slotQueue = new Map<string, Array<{ text: string; images?: ImageAttachment[] }>>();
+  /** Messages for agents waiting on a slot; they start as one prompt when a slot arrives. */
+  private readonly slotQueue = new Map<string, QueuedPrompt[]>();
+  /** Abort controllers for agents currently waiting in `slots.semaphore.acquire()`. */
+  private readonly slotWaitAborts = new Map<string, AbortController>();
+  /** In-flight dispatched prompts mapped to their exact outbox entry IDs. */
+  private readonly dispatchedOutbox = new Map<string, DispatchedOutbox[]>();
   /** The turn id a dispatched prompt's `agent_start` takes, so `send` can return it beforehand. */
   private readonly reservedTurns = new Map<string, string>();
   /** Tags on every tool process this host starts, to find leftovers of an earlier run. */
@@ -379,6 +270,12 @@ export class PiAgentHost {
   private readonly registryDir: string;
   private readonly protectedDirs: string[];
   private readonly protectedExceptions: string[];
+  private readonly stateDir: string;
+  private readonly agentsDir: string;
+  /** Agents whose record or timeline changed since the last flush. */
+  private readonly dirtyAgents = new Set<string>();
+  /** Counters, workspaces, journal or interrupted turns changed since the last flush. */
+  private indexDirty = true;
 
   private readonly options: PiAgentHostOptions;
 
@@ -386,8 +283,10 @@ export class PiAgentHost {
     this.options = options;
     this.modelRuntime = options.modelRuntime;
     mkdirSync(path.join(options.dataDir, "sessions"), { recursive: true });
+    this.stateDir = path.join(options.dataDir, "state");
+    this.agentsDir = prepareStateDirs(options.dataDir);
     this.homeId = createHash("sha1").update(path.resolve(options.dataDir)).digest("hex").slice(0, 16);
-    this.slots = options.maxRunningTurns ? new Semaphore(options.maxRunningTurns) : null;
+    this.slots = new TurnSlotTracker(options.maxRunningTurns);
     this.registryDir = path.join(options.dataDir, "tool-pids");
     prepareRegistry(this.registryDir);
     this.protectedDirs = options.protectedDirs ?? [options.dataDir];
@@ -402,7 +301,7 @@ export class PiAgentHost {
       try {
         this.pruneArchived();
       } catch (error) {
-        this.note(`prune failed: ${errorText(error)}`);
+        this.note(`prune failed: ${errorMessage(error)}`);
       }
     }, PRUNE_INTERVAL_MS);
     this.pruneTimer.unref?.();
@@ -444,7 +343,7 @@ export class PiAgentHost {
       try {
         listener(event);
       } catch (error) {
-        this.note(`agent event listener failed: ${errorText(error)}`);
+        this.note(`agent event listener failed: ${errorMessage(error)}`);
       }
     }
   }
@@ -495,7 +394,7 @@ export class PiAgentHost {
     if (entry) {
       const settled = entry;
       const done = Promise.all(runs).then((results) => {
-        // A handler failed: keep the entry, so the next start delivers it again (at least once).
+        // A handler failed: keep the entry so the next start delivers it again (at least once).
         if (results.every(Boolean) || settled.attempts! >= MAX_DELIVERIES) {
           if (!results.every(Boolean)) this.note(`hook ${name} (${settled.id}) dropped after ${settled.attempts} deliveries`);
           this.journal = this.journal.filter((e) => e.id !== settled.id);
@@ -514,8 +413,9 @@ export class PiAgentHost {
   }
 
   /**
-   * After a crash, once the plugins' hooks are registered: re-deliver lifecycle hooks that had not
-   * settled, then end (or resume) the turns the daemon died in. Call once, after plugins start.
+   * After a crash, once the plugins' hooks are registered: notify about permissions orphaned by
+   * the crash, re-deliver unsettled durable hooks, then end (or resume) interrupted turns and
+   * re-send outbox entries. Call once, after plugins start.
    */
   async recover(): Promise<{ redelivered: number; interrupted: string[]; killedGroups: number; resentMessages: number }> {
     // First: commands an earlier run left running would race a resumed turn.
@@ -528,8 +428,18 @@ export class PiAgentHost {
         for (const p of swept.stale) this.note(`recover: ended leftover tool process ${p.pid} (group ${p.pgid}, agent ${p.agent ?? "?"})`);
       }
     } catch (error) {
-      this.note(`recover: could not sweep leftover tool processes: ${errorText(error)}`);
+      this.note(`recover: could not sweep leftover tool processes: ${errorMessage(error)}`);
     }
+
+    // Notify listeners/hooks about permission prompts that were pending when the previous daemon died.
+    for (const orphan of this.orphanedPermissions.splice(0)) {
+      const record = this.agents.get(orphan.agentId);
+      if (!record || record.archivedAt) continue;
+      const resolution = { behavior: "deny" as const, message: "The daemon restarted.", cancelled: true, reason: "daemon_restarted" };
+      this.emit({ type: "permission.resolved", agentId: orphan.agentId, requestId: orphan.requestId, response: resolution });
+      this.fire("agent.permission.after", { agent: this.hookAgent(record), requestId: orphan.requestId, resolution });
+    }
+
     const pending = [...this.journal];
     let redelivered = 0;
     for (const entry of pending) {
@@ -545,9 +455,8 @@ export class PiAgentHost {
       this.fire(entry.name, entry.payload, entry);
       redelivered += 1;
     }
+
     // One agent that cannot recover (unknown model, broken session) must not stop the others.
-    // Each turn stays in the index until it is dealt with, so a crash during recovery leaves the
-    // rest for the next start.
     const interrupted = [...this.interrupted];
     const handled = (turn: Interrupted) => {
       this.interrupted = this.interrupted.filter((t) => t !== turn);
@@ -566,7 +475,6 @@ export class PiAgentHost {
       const waiting = turn.waitingOn.length > 0 ? ` It was waiting on approval for: ${turn.waitingOn.join("; ")}.` : "";
       const fail = (why: string) => {
         this.note(`recover: ${turn.id} ${turn.turnId} failed (${why})`);
-        // Off the list in the same index write that journals the hook (`fire` flushes).
         handled(turn);
         this.fire("agent.turn.after", {
           agent: this.hookAgent(record),
@@ -580,8 +488,6 @@ export class PiAgentHost {
       }
       try {
         this.note(`recover: resuming ${turn.id}`);
-        // Not kept in the outbox: if it fails, the turn ends as failed below; if the daemon dies
-        // before it lands, the turn is still open and the next start resumes it again.
         await this.send(
           turn.id,
           `[Host] The daemon restarted while your last turn was running.${waiting} Check what was already done, then continue the task; repeat a tool call if it did not complete.`,
@@ -590,12 +496,12 @@ export class PiAgentHost {
         handled(turn);
         this.flush();
       } catch (error) {
-        this.note(`recover: could not recover ${turn.id}: ${errorText(error)}`);
+        this.note(`recover: could not recover ${turn.id}: ${errorMessage(error)}`);
         broken.add(turn.id);
-        // A parent waiting on this turn must hear that it ended.
         fail("could not resume");
       }
     }
+
     // Messages a crash caught between send and transcript: deliver them now, in order.
     let resent = 0;
     for (const record of this.agents.values()) {
@@ -607,12 +513,16 @@ export class PiAgentHost {
       try {
         for (const entry of [...record.outbox]) {
           this.note(`recover: re-sending ${entry.id} to ${record.id}`);
-          await this.send(record.id, entry.text, { activeTurnBehavior: "queue", redelivery: true, ...(entry.images ? { images: entry.images } : {}) });
+          await this.send(record.id, entry.text, {
+            activeTurnBehavior: "queue",
+            redelivery: true,
+            ...(entry.images ? { images: entry.images } : {}),
+          });
           resent += 1;
         }
       } catch (error) {
         // The rest stay in the outbox for the next start.
-        this.note(`recover: could not re-send to ${record.id}: ${errorText(error)}`);
+        this.note(`recover: could not re-send to ${record.id}: ${errorMessage(error)}`);
       }
     }
     return {
@@ -623,7 +533,6 @@ export class PiAgentHost {
     };
   }
 
-  /** Waits until no hook, tool or turn work started by the host is still running. */
   /**
    * Waits until no hook is being delivered and every running agent is either done or blocked on a
    * permission request (which only an answer moves on).
@@ -724,7 +633,6 @@ export class PiAgentHost {
     const agent = this.require(id);
     for (const [key, value] of Object.entries(patch)) {
       if (value === null) delete agent.metadata[key];
-      // A copy: the caller changing its object later must not change the record.
       else agent.metadata[key] = structuredClone(value);
     }
     agent.updatedAt = now();
@@ -741,7 +649,7 @@ export class PiAgentHost {
     const agent = await this.inOrder(id, async () => {
       const record = this.require(id);
       if (record.archivedAt) throw new Error(`Agent ${id} is archived`);
-      await this.close(id, false);
+      await this.close(id, "closed");
       return record;
     });
     await this.open(agent, "refresh");
@@ -753,61 +661,65 @@ export class PiAgentHost {
     if (record.archivedAt) throw new Error(`Agent ${id} is archived`);
     const resolvedModel = patch.model !== undefined ? this.options.resolveModel(patch.model) : undefined;
     if (patch.disabledTools !== undefined && (!Array.isArray(patch.disabledTools) || patch.disabledTools.some((t) => typeof t !== "string"))) {
-      throw new Error("disabledTools must be a list of tool names");
+      throw new AgentInputError("disabledTools must be a list of tool names");
     }
     if (patch.skillPaths !== undefined && (!Array.isArray(patch.skillPaths) || patch.skillPaths.some((p) => typeof p !== "string"))) {
-      throw new Error("skillPaths must be a list of paths");
+      throw new AgentInputError("skillPaths must be a list of paths");
     }
     if (patch.systemPromptBase != null && !isPromptBase(patch.systemPromptBase)) {
       throw new AgentInputError(`systemPromptBase must be one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
+    }
+    if (
+      patch.systemPrompt !== undefined &&
+      patch.systemPrompt !== null &&
+      (typeof patch.systemPrompt !== "object" ||
+        (patch.systemPrompt.mode !== "replace" && patch.systemPrompt.mode !== "append") ||
+        typeof patch.systemPrompt.text !== "string")
+    ) {
+      throw new AgentInputError('systemPrompt must be { mode: "replace" | "append", text: string } or null');
     }
     if (
       patch.labels !== undefined &&
       (!patch.labels || typeof patch.labels !== "object" || Array.isArray(patch.labels) ||
         Object.values(patch.labels).some((v) => v !== null && typeof v !== "string"))
     ) {
-      throw new Error("labels must map names to strings (null deletes)");
+      throw new AgentInputError("labels must map names to strings (null deletes)");
     }
     const live = this.live.get(id);
     const cwdChanged = patch.cwd !== undefined && patch.cwd !== record.cwd;
     if (cwdChanged) checkCwd(patch.cwd!);
-    if (cwdChanged && (live?.session.isStreaming || record.status === "running")) {
-      throw new Error("Cannot change cwd while a turn is running");
+    if (cwdChanged && this.busy(id)) {
+      throw new AgentConflictError("Cannot change cwd while a turn is running");
     }
     const nextMcp = patch.mcpServers === undefined ? undefined : patch.mcpServers === null ? {} : mcpServersOf(patch.mcpServers);
     if (nextMcp === undefined || isDeepStrictEqual(nextMcp, this.mcpServers.get(id) ?? {})) {
-      // No new servers (the same again are a no-op, also mid-turn): applies at once.
       const needsReload = this.applyPatch(record, patch, cwdChanged);
-      // An open still in flight would come up with the old settings: reload it too.
       if (needsReload && (live || this.opening.has(id))) {
         await this.reload(id);
       } else if (live) {
         if (resolvedModel) await live.session.setModel(resolvedModel as never);
-        if (patch.thinkingLevel !== undefined && patch.thinkingLevel !== null && THINKING_LEVELS.has(patch.thinkingLevel)) {
+        if (patch.thinkingLevel !== undefined && patch.thinkingLevel !== null && THINKING_LEVEL_SET.has(patch.thinkingLevel)) {
           live.session.setThinkingLevel(patch.thinkingLevel as ThinkingLevel);
         }
         if (patch.compaction !== undefined) live.session.setAutoCompactionEnabled(patch.compaction);
       }
     } else {
-      // New servers need a reopen, which would cut a turn: refused at once while one runs (no waiting
-      // for it), and checked again in line with the sends, so one queued ahead that started a turn wins.
-      // The whole PATCH applies inside the line or not at all, and the servers change only once the old
-      // session (or an open still in flight) is closed: no rollback, no session on stale servers.
       const conflict = () => new AgentConflictError("Cannot change mcpServers while a turn is running or waiting for approval");
       if (this.busy(id)) throw conflict();
       const reopen = await this.inOrder(id, async () => {
         if (this.require(id).archivedAt) throw new Error(`Agent ${id} is archived`);
         if (this.busy(id)) throw conflict();
         const wasOpen = Boolean(this.live.get(id) || this.opening.has(id));
-        if (wasOpen) await this.close(id, false);
+        if (wasOpen) await this.close(id, "closed");
         this.applyPatch(record, patch, cwdChanged, nextMcp);
         return wasOpen;
       });
-      // Outside the line, like `reload`: a slow `agent.open.before` hook must not hold up a delete.
       if (reopen) await this.open(record, "refresh");
     }
+    const updated = this.info(id);
+    if (!updated) throw new Error(`Agent ${id} not found`);
     this.emit({ type: "updated", agentId: id });
-    return this.info(id)!;
+    return updated;
   }
 
   /** Writes a validated PATCH into the record (and the agent's servers); true when an open session must reload. */
@@ -861,12 +773,14 @@ export class PiAgentHost {
 
   /** Manually compacts the session context. */
   async compact(id: string, instructions?: string): Promise<CompactionSummary> {
-    const record = this.require(id);
-    if (record.archivedAt) throw new Error(`Agent ${id} is archived`);
-    this.lastActive.set(id, Date.now());
-    const live = this.live.get(id) ?? (await this.open(record, "resume"));
-    const result = await live.session.compact(instructions);
-    return { summary: result.summary, tokensBefore: result.tokensBefore };
+    return this.inOrder(id, async () => {
+      const record = this.require(id);
+      if (record.archivedAt) throw new Error(`Agent ${id} is archived`);
+      this.lastActive.set(id, Date.now());
+      const live = this.live.get(id) ?? (await this.open(record, "resume"));
+      const result = await live.session.compact(instructions);
+      return { summary: result.summary, tokensBefore: result.tokensBefore };
+    });
   }
 
   /** Clears the session history and starts fresh on the next turn. */
@@ -877,31 +791,45 @@ export class PiAgentHost {
   private async resetNow(id: string): Promise<void> {
     const record = this.require(id);
     if (record.archivedAt) throw new Error(`Agent ${id} is archived`);
-    await this.close(id, false);
-    const sessions = path.join(this.options.dataDir, "sessions");
-    if (
-      record.sessionFile &&
-      isInside(record.sessionFile, sessions) &&
-      ![...this.agents.values()].some((a) => a !== record && a.sessionFile === record.sessionFile)
-    ) {
-      rmSync(record.sessionFile, { force: true });
-    }
+    this.cancelSlotWait(id);
+    await this.close(id, "closed");
+    await this.drainActiveRun(id);
+    removeUnreferencedSessionFile(record.sessionFile, path.join(this.options.dataDir, "sessions"), this.agents.values(), record);
     record.sessionFile = null;
     record.outbox = [];
     record.activeTurn = null;
     this.timelines.delete(id);
+    this.dispatchedOutbox.delete(id);
     this.slotQueue.delete(id);
     this.reservedTurns.delete(id);
     this.setStatus(record, "idle");
+    this.resolveIdleWaiters(id);
     record.updatedAt = now();
     this.markDirty(id);
     this.flush();
     this.emit({ type: "updated", agentId: id });
   }
 
-  /** Stops the agent's running turn, if any; the session stays open. */
+  /** Stops the agent's running turn (or queued slot wait), if any; the session stays open. */
   async abort(id: string): Promise<void> {
-    const live = this.live.get(this.require(id).id);
+    const record = this.require(id);
+    if (this.cancelSlotWait(id)) {
+      const reserved = this.reservedTurns.get(id);
+      this.reservedTurns.delete(id);
+      const queued = this.slotQueue.get(id) ?? [];
+      this.slotQueue.delete(id);
+      const ids = queued.map((q) => q.outboxId).filter((v): v is string => Boolean(v));
+      if (ids.length > 0) this.dropOutboxIds(record, ids);
+      if (reserved) {
+        const outcome: TurnOutcome = { kind: "canceled", reason: "interrupted" };
+        this.note(`turn.end ${id} ${reserved} canceled (slot wait aborted)`);
+        this.emit({ type: "turn.ended", agentId: id, turnId: reserved, outcome });
+        this.fire("agent.turn.after", { agent: this.hookAgent(record), turnId: reserved, outcome });
+      }
+      this.afterRun(record);
+      return;
+    }
+    const live = this.live.get(record.id);
     if (live?.session.isStreaming) await live.session.abort();
   }
 
@@ -966,6 +894,22 @@ export class PiAgentHost {
     if (input.systemPromptBase !== undefined && !isPromptBase(input.systemPromptBase)) {
       throw new AgentInputError(`systemPromptBase must be one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
     }
+    if (
+      input.systemPrompt !== undefined &&
+      (typeof input.systemPrompt !== "object" ||
+        input.systemPrompt === null ||
+        (input.systemPrompt.mode !== "replace" && input.systemPrompt.mode !== "append") ||
+        typeof input.systemPrompt.text !== "string")
+    ) {
+      throw new AgentInputError('systemPrompt must be { mode: "replace" | "append", text: string }');
+    }
+    if (
+      input.labels !== undefined &&
+      (!input.labels || typeof input.labels !== "object" || Array.isArray(input.labels) ||
+        Object.values(input.labels).some((v) => typeof v !== "string"))
+    ) {
+      throw new AgentInputError("labels must map names to strings");
+    }
     const mcpServers = input.mcpServers === undefined ? undefined : mcpServersOf(input.mcpServers);
     const cap = this.options.maxActiveChildren;
     if (parent && cap !== undefined) {
@@ -1019,13 +963,10 @@ export class PiAgentHost {
     } catch (error) {
       // No zombie: gone from memory and disk (and from the child cap); the id stays used.
       this.agents.delete(id);
-      this.extraTools.delete(id);
-      this.extraExtensions.delete(id);
-      this.mcpServers.delete(id);
-      this.dirtyAgents.delete(id);
-      rmSync(path.join(this.stateDir, "agents", `${id}.json`), { force: true });
+      this.evictAgentRuntime(id);
+      rmSync(path.join(this.agentsDir, `${id}.json`), { force: true });
       this.flush();
-      this.note(`create ${id} failed: ${errorText(error)}`);
+      this.note(`create ${id} failed: ${errorMessage(error)}`);
       throw error;
     }
     this.emit({ type: "created", agentId: id });
@@ -1033,7 +974,9 @@ export class PiAgentHost {
     this.touch(record);
     this.fire("agent.create.after", { agent: this.hookAgent(record) });
     if (input.prompt) await this.send(id, input.prompt, {});
-    return this.info(id)!;
+    const created = this.info(id);
+    if (!created) throw new Error(`Agent ${id} was deleted during creation`);
+    return created;
   }
 
   private require(id: string): AgentRecord {
@@ -1070,6 +1013,8 @@ export class PiAgentHost {
     };
   }
 
+  // ---------------------------------------------------------------- Pi session lifecycle
+
   /** The agent's open session, or one open shared by every caller asking meanwhile. */
   private open(record: AgentRecord, reason: OpenRequest["reason"]): Promise<Live> {
     const live = this.live.get(record.id);
@@ -1085,6 +1030,7 @@ export class PiAgentHost {
 
   /** Opens the agent's Pi session; `agent.open.before` hooks add tools, extensions, skills and system prompt. */
   private async openNow(record: AgentRecord, reason: OpenRequest["reason"]): Promise<Live> {
+    if (this.shuttingDown) throw new Error(`Host is shutting down; cannot open ${record.id}`);
     const request: OpenRequest = {
       agentId: record.id,
       workspaceId: record.workspaceId,
@@ -1118,7 +1064,6 @@ export class PiAgentHost {
       if (names.has(tool.name)) throw new Error(`Tool ${tool.name} for ${record.id} is defined twice`);
       names.add(tool.name);
     }
-    // Only `undefined` falls back: a hook that sets `null` fails validation instead of silently resetting.
     const base = opened.systemPromptBase === undefined ? request.systemPromptBase : opened.systemPromptBase;
     if (!isPromptBase(base)) {
       throw new Error(`systemPromptBase ${String(base)} for ${record.id} is not one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
@@ -1126,22 +1071,20 @@ export class PiAgentHost {
     const waiting = new Map<string, (response: Json) => void>();
     const skillPaths = [...new Set((opened.skillPaths ?? []).filter(Boolean))];
     const declaredMcp = this.mcpServers.get(record.id);
-    const extensions = [...(opened.extensions ?? []), ...(declaredMcp ? [mcpExtension(declaredMcp, this.options.dataDir, (line) => this.note(`agent ${record.id} ${line}`))] : [])];
+    const extensions = [
+      ...(opened.extensions ?? []),
+      ...(declaredMcp ? [mcpExtension(declaredMcp, this.options.dataDir, (line) => this.note(`agent ${record.id} ${line}`))] : []),
+    ];
     const own = record.systemPrompt;
     const appended = [...(own?.mode === "append" ? [own.text] : []), ...(opened.appendSystemPrompt ?? [])].filter(
       (part) => part.length > 0,
     );
-    // `pi`: no custom prompt, so Pi builds its stock one. Every other base sends a custom prompt, which
-    // drops Pi's `<tools>`/`<rules>`/`<docs>`; `none`/`provider` then strip that preamble per request (bridge).
     const custom = this.options.defaultSystemPrompt;
     const basePrompt = base === "pi" ? undefined : custom && custom !== "pi" ? custom : DEFAULT_MINIMAL_SYSTEM_PROMPT;
     const loader = new DefaultResourceLoader({
       cwd: record.cwd,
       agentDir: path.join(this.options.dataDir, "agent"),
       ...(basePrompt !== undefined ? { systemPrompt: basePrompt } : {}),
-      // Pass append blocks via Pi's native `<addendum>` section instead of returning `systemPrompt`
-      // from `before_agent_start` (which forces full head projection and bypasses Pi's section-diff
-      // prompt caching). Empty `appendSystemPrompt` also prevents loading stray `APPEND_SYSTEM.md`.
       appendSystemPrompt: [],
       ...(own?.mode !== "replace" && appended.length > 0 ? { appendSystemPromptOverride: () => appended } : {}),
       noExtensions: true,
@@ -1155,13 +1098,14 @@ export class PiAgentHost {
     } as ConstructorParameters<typeof DefaultResourceLoader>[0]);
     await loader.reload();
     const sessionDir = path.join(this.options.dataDir, "sessions");
-    const sessionManager = record.sessionFile && existsSync(record.sessionFile)
-      ? SessionManager.open(record.sessionFile, sessionDir, record.cwd)
-      : SessionManager.create(record.cwd, sessionDir);
+    const sessionManager =
+      record.sessionFile && existsSync(record.sessionFile)
+        ? SessionManager.open(record.sessionFile, sessionDir, record.cwd)
+        : SessionManager.create(record.cwd, sessionDir);
     const settings = this.settingsOf(record);
-    const thinking = THINKING_LEVELS.has(record.thinkingOptionId ?? "")
+    const thinking = THINKING_LEVEL_SET.has(record.thinkingOptionId ?? "")
       ? (record.thinkingOptionId as ThinkingLevel)
-      : (settings.thinkingLevel as ThinkingLevel | undefined) ?? this.options.thinkingLevel;
+      : ((settings.thinkingLevel as ThinkingLevel | undefined) ?? this.options.thinkingLevel);
     const settingsManager = SettingsManager.inMemory(settings as never);
     const { session } = await createAgentSession({
       cwd: record.cwd,
@@ -1170,8 +1114,6 @@ export class PiAgentHost {
       ...(thinking ? { thinkingLevel: thinking } : {}),
       modelRuntime: this.options.modelRuntime,
       resourceLoader: loader,
-      // Pi's bash, with every command tagged so a later run can find what this one left behind, and
-      // Pi's file tools with the daemon home checked again right before each file operation.
       customTools: [
         ...(guardedFileTools(record.cwd, this.protectedDirs, this.protectedExceptions, {
           autoResizeImages: settingsManager.getImageAutoResize(),
@@ -1188,8 +1130,6 @@ export class PiAgentHost {
       sessionManager,
       settingsManager,
     });
-    // Pi runs `session_start`/`session_shutdown` only for bound sessions, and its MCP extension connects
-    // on `session_start`: bind the sessions with declared servers (others keep their unbound lifecycle).
     const bound = declaredMcp !== undefined;
     if (bound) {
       try {
@@ -1199,10 +1139,11 @@ export class PiAgentHost {
         throw error;
       }
     }
-    // Deleted or archived while the hooks and Pi set up: no zombie session, no events after `deleted`.
-    if (this.agents.get(record.id) !== record || record.archivedAt) {
+    // Deleted, archived, or host shutting down while hooks and Pi set up: dispose immediately.
+    if (this.shuttingDown || this.agents.get(record.id) !== record || record.archivedAt) {
       await disposeSession(session, bound);
-      throw new Error(`Agent ${record.id} was ${record.archivedAt ? "archived" : "deleted"} while its session opened`);
+      const why = this.shuttingDown ? "host shut down" : record.archivedAt ? "archived" : "deleted";
+      throw new Error(`Agent ${record.id} was ${why} while its session opened`);
     }
     record.sessionFile = session.sessionFile ?? record.sessionFile;
     this.markDirty(record.id);
@@ -1210,7 +1151,6 @@ export class PiAgentHost {
     const live: Live = { session, unsubscribe, waiting, ...(bound ? { bound } : {}) };
     this.live.set(record.id, live);
     this.sessionCwds.set(session.sessionId, record.cwd);
-    // `replace` owns the whole prompt, so native providers must drop their harness prompt too.
     this.sessionPromptBases.set(session.sessionId, own?.mode === "replace" ? "none" : base);
     this.save();
     return live;
@@ -1233,7 +1173,7 @@ export class PiAgentHost {
         parameters: z.toJSONSchema(tool.input, { io: "input" }) as never,
         execute: async (_id: string, params: unknown, signal?: AbortSignal) => {
           const input = tool.input.parse(params);
-          const result = await tool.execute(input, { agent: this.hookAgent(record), signal: signal ?? this.signal });
+          const result = await tool.execute(input, { agent: this.hookAgent(record), signal: signal ?? this.shutdownAbort.signal });
           const text = result.text ?? JSON.stringify(result.structuredContent ?? null);
           if (result.isError) throw new Error(text);
           return {
@@ -1251,10 +1191,7 @@ export class PiAgentHost {
         return { systemPrompt: [...replaced, ...(skills ? [skills] : [])].join("\n\n") };
       });
     }
-    // `replace` returns its own whole prompt from `before_agent_start`: nothing to strip.
     if (own?.mode !== "replace" && (base === "none" || base === "provider")) {
-      // Runs on the request-time copy: the transcript keeps the preamble, so section diffs and the
-      // cached prefix stay stable while the model never sees it.
       pi.on("context_with_system", (event) => {
         for (const message of event.messages) {
           if (message.role === "system" && message.sections && "preamble" in message.sections) {
@@ -1270,13 +1207,9 @@ export class PiAgentHost {
       const pluginTool = pluginTools.get(event.toolName);
       let defaultDecision: "allow" | "deny" | "ask";
       if (pluginTool) {
-        // Plugin tools default to allow in every mode (plan too) and skip the daemon-home check: their
-        // path-like arguments name plugin data. `agent.permission.decide` hooks may tighten them.
         if (decideHandlers.length === 0) return undefined;
         defaultDecision = "allow";
       } else {
-        // The daemon's own files (token, auth, every agent's sessions) are off limits in every mode.
-        // The cwd the tool itself resolves against (`ctx.cwd || cwd` in Pi's tools).
         const cwd = ctx.cwd || record.cwd;
         const secret = protectedTarget(event.toolName, input, cwd, this.protectedDirs, this.protectedExceptions);
         if (secret !== null) {
@@ -1292,11 +1225,10 @@ export class PiAgentHost {
           if (defaultDecision === "deny") return { block: true, reason: "Plan mode is read-only." };
         }
       }
-      const base = permissionRequestOf(`perm-${this.nextRequest++}`, event.toolName, input);
+      const baseReq = permissionRequestOf(`perm-${this.nextRequest++}`, event.toolName, input);
       const request: PermissionRequest = pluginTool
-        ? { ...base, title: pluginTool.title ?? base.name, metadata: { ...(base.metadata as object | undefined), source: "plugin" } }
-        : base;
-      this.indexDirty = true;
+        ? { ...baseReq, title: pluginTool.title ?? baseReq.name, metadata: { ...(baseReq.metadata as object | undefined), source: "plugin" } }
+        : baseReq;
       if (decideHandlers.length > 0) {
         let decision: "allow" | "deny" | "ask" = defaultDecision;
         let denyMessage = defaultDecision === "deny" ? "Plan mode is read-only." : "Denied.";
@@ -1320,21 +1252,18 @@ export class PiAgentHost {
         if (decision === "allow") return undefined;
         if (decision === "deny") return { block: true, reason: denyMessage };
       }
-      // Read once: Pi's `ctx.signal` getter throws once the session is disposed (archived meanwhile).
+      // Persist the incremented request counter only when a permission prompt is actually issued.
+      this.indexDirty = true;
+      // Read once: Pi's `ctx.signal` getter throws once the session is disposed.
       const signal = ctx.signal;
-      // A turn blocked on approval does not hold a slot: the boss may need it to answer.
-      const suspended = this.slots !== null && this.holding.delete(record.id);
-      if (suspended) this.slots!.release();
+      const suspended = this.slots.suspendForPermission(record.id);
       const response = await this.ask(record, request, waiting, signal);
-      // Closed (archived, reloaded) or aborted while it waited: whoever did that may hold the slot and
-      // be waiting for this run to end, so it must not wait for a slot again.
-      const gone = () => signal?.aborted || this.live.get(record.id)?.waiting !== waiting;
-      if (gone()) return { block: true, reason: "The turn was stopped." };
+      const gone = () => Boolean(signal?.aborted || this.live.get(record.id)?.waiting !== waiting);
       if (suspended) {
-        if (!(await this.slots!.acquire(signal))) return { block: true, reason: "The turn was stopped." };
-        // Held until the run ends (`afterRun` releases it), also when it was stopped meanwhile.
-        this.holding.add(record.id);
-        if (gone()) return { block: true, reason: "The turn was stopped." };
+        const resumed = await this.slots.resumeAfterPermission(record.id, signal, gone);
+        if (!resumed) return { block: true, reason: "The turn was stopped." };
+      } else if (gone()) {
+        return { block: true, reason: "The turn was stopped." };
       }
       if (response.behavior === "allow") return undefined;
       const message = typeof response.message === "string" ? response.message : "Denied.";
@@ -1356,7 +1285,6 @@ export class PiAgentHost {
   ): Promise<Json> {
     return new Promise<Json>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      // Every way out (answer, abort, close, timeout) comes through here, so no timer outlives the request.
       const finish = (response: Json) => {
         clearTimeout(timer);
         waiting.delete(request.id);
@@ -1369,8 +1297,11 @@ export class PiAgentHost {
         this.touch(record);
         const response = { behavior: "deny" as const, message: "The turn was aborted." };
         finish(response);
-        // UIs showing the prompt must drop it.
-        if (pending) this.emit({ type: "permission.resolved", agentId: record.id, requestId: request.id, response: { ...response, cancelled: true } });
+        if (pending) {
+          const resolution = { ...response, cancelled: true, reason: "aborted" };
+          this.emit({ type: "permission.resolved", agentId: record.id, requestId: request.id, response: resolution });
+          this.fire("agent.permission.after", { agent: this.hookAgent(record), requestId: request.id, resolution });
+        }
       };
       if (signal?.aborted) return onAbort();
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -1379,12 +1310,10 @@ export class PiAgentHost {
       record.updatedAt = now();
       this.markDirty(record.id);
       this.flush();
-      // Node's timers wrap past 2^31-1 ms to 1ms: clamp; unset, non-finite or <= 0 means never.
       const configured = this.options.permissionTimeoutMs;
       const timeoutMs = typeof configured === "number" && Number.isFinite(configured) && configured > 0 ? Math.min(configured, MAX_TIMER_MS) : 0;
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
-          // Answered or cancelled meanwhile: nothing to do.
           if (waiting.get(request.id) !== finish) return;
           record.pendingPermissions = record.pendingPermissions.filter((p) => p.id !== request.id);
           this.touch(record);
@@ -1417,21 +1346,34 @@ export class PiAgentHost {
     this.fire("agent.permission.after", { agent: this.hookAgent(record), requestId, resolution: response });
   }
 
+  // ---------------------------------------------------------------- sending and turn slots
+
   /** Sends to one agent are handled one at a time, in order. */
   send(id: string, text: string, options: SendOptions = {}): Promise<{ turnId?: string }> {
     return this.inOrder(id, () => this.sendNow(id, text, options));
   }
 
-  /** Runs after the agent's earlier sends (and deletes) and before its later ones. */
+  /** Serializes lifecycle and send operations per agent. */
   private inOrder<T>(id: string, task: () => Promise<T>): Promise<T> {
-    const previous = this.sendLocks.get(id) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(task);
-    const tail = next.catch(() => undefined);
-    this.sendLocks.set(id, tail);
-    void tail.then(() => {
-      if (this.sendLocks.get(id) === tail) this.sendLocks.delete(id);
-    });
-    return next;
+    return this.agentMutex.run(id, task);
+  }
+
+  private dropOutboxIds(record: AgentRecord, ids: readonly string[]): boolean {
+    if (!record.outbox?.length || ids.length === 0) return false;
+    const drop = new Set(ids);
+    const before = record.outbox.length;
+    record.outbox = record.outbox.filter((entry) => !drop.has(entry.id));
+    if (record.outbox.length === before) return false;
+    this.markDirty(record.id);
+    this.flush();
+    return true;
+  }
+
+  private recordDispatchedOutbox(agentId: string, text: string, ids: string[]): void {
+    if (ids.length === 0) return;
+    const queue = this.dispatchedOutbox.get(agentId) ?? [];
+    queue.push({ text, ids });
+    this.dispatchedOutbox.set(agentId, queue);
   }
 
   private async sendNow(id: string, text: string, options: SendOptions): Promise<{ turnId?: string }> {
@@ -1439,98 +1381,120 @@ export class PiAgentHost {
     if (record.archivedAt) throw new Error(`Agent ${id} is archived`);
     const images = options.images?.length ? options.images.map((img) => ({ mimeType: img.mimeType, data: img.data })) : undefined;
     const piImages = images?.map((img) => ({ type: "image" as const, mimeType: img.mimeType, data: img.data }));
-    const entry = options.redelivery ? undefined : { id: `msg-${this.nextJournal++}`, text, ...(images ? { images } : {}) };
+    const entry: OutboxEntry | undefined = options.redelivery
+      ? undefined
+      : { id: `msg-${this.nextJournal++}`, text, ...(images ? { images } : {}) };
     if (entry) {
       (record.outbox ??= []).push(entry);
       this.markDirty(id);
       this.indexDirty = true;
       this.flush();
     }
+    const rollbackEntry = () => {
+      if (entry) this.dropOutboxIds(record, [entry.id]);
+    };
     this.lastActive.set(id, Date.now());
     let live = this.live.get(id);
     if (!live) {
       try {
         live = await this.open(record, "resume");
       } catch (error) {
-        // Could not open (unknown model, provider error): replaying it at every start would fail the same way.
-        if (entry && record.outbox?.includes(entry)) {
-          record.outbox = record.outbox.filter((e) => e !== entry);
-          this.markDirty(id);
-          this.indexDirty = true;
-          this.flush();
-        }
+        rollbackEntry();
         throw error;
       }
     }
     const behavior = options.activeTurnBehavior ?? "steer";
     this.note(`send ${id} ${behavior} ${text.slice(0, 60).replace(/\s+/g, " ")}`);
-    if (live.session.isStreaming) {
-      if (behavior === "interrupt") {
-        await live.session.abort();
-        await live.session.waitForIdle();
-      } else if (behavior === "queue") {
-        await live.session.followUp(text, piImages);
-        return {};
-      } else {
-        await live.session.steer(text, piImages);
-        return {};
-      }
-    }
-    // The previous run ended its turn but has not settled: wait, then fold in if it went on.
-    const settling = this.activeRuns.get(id);
-    if (settling) {
-      await settling;
+    try {
       if (live.session.isStreaming) {
-        await live.session.followUp(text, piImages);
-        return {};
+        if (behavior === "interrupt") {
+          await live.session.abort();
+          await live.session.waitForIdle();
+        } else if (behavior === "queue") {
+          if (entry) this.recordDispatchedOutbox(id, text, [entry.id]);
+          await live.session.followUp(text, piImages);
+          return {};
+        } else {
+          if (entry) this.recordDispatchedOutbox(id, text, [entry.id]);
+          await live.session.steer(text, piImages);
+          return {};
+        }
       }
-    }
-    // Already waiting for a slot: this message joins the prompt that starts when it comes.
-    const queued = this.slotQueue.get(id);
-    if (queued) {
-      queued.push({ text, ...(images ? { images } : {}) });
-      const turnId = this.reservedTurns.get(id);
-      return turnId ? { turnId } : {};
-    }
-    this.setStatus(record, "running");
-    this.touch(record);
-    if (this.slots && !this.holding.has(id)) {
-      this.slotQueue.set(id, [{ text, ...(images ? { images } : {}) }]);
-      const turnId = this.reserveTurn(id);
-      this.note(`slot wait ${id}`);
-      const wait = this.slots.acquire().then(async () => {
-        const entries = this.slotQueue.get(id) ?? [];
-        this.slotQueue.delete(id);
-        if (record.archivedAt || entries.length === 0 || this.agents.get(id) !== record) {
-          this.slots!.release();
-          this.afterRun(record);
-          return;
+      const settling = this.activeRuns.get(id);
+      if (settling) {
+        await settling;
+        if (live.session.isStreaming) {
+          if (entry) this.recordDispatchedOutbox(id, text, [entry.id]);
+          await live.session.followUp(text, piImages);
+          return {};
         }
-        this.holding.add(id);
-        try {
-          // Closed meanwhile (idle, reload): reopen rather than drop the messages.
-          const current = this.live.get(id) ?? (await this.open(record, "resume"));
-          const combinedImages = entries.flatMap((e) => e.images ?? []);
-          const texts = entries.map((e) => e.text);
-          await this.startRun(record, current, texts.join("\n\n"), combinedImages.length ? combinedImages : undefined, texts);
-        } catch (error) {
-          this.note(`${id} could not start its queued run: ${errorText(error)}`);
-          // `send` already handed out this turn's id: it ends, failed, rather than never.
-          const reserved = this.reservedTurns.get(id);
-          if (reserved) {
-            this.reservedTurns.delete(id);
-            this.failUnstarted(record, reserved, authHint(errorText(error)), entries.map((e) => e.text));
+      }
+      // Already waiting for a slot: this message joins the prompt that starts when it comes.
+      const queued = this.slotQueue.get(id);
+      if (queued) {
+        queued.push({ text, ...(images ? { images } : {}), ...(entry ? { outboxId: entry.id } : {}) });
+        const turnId = this.reservedTurns.get(id);
+        return turnId ? { turnId } : {};
+      }
+      this.setStatus(record, "running");
+      this.touch(record);
+      if (this.slots.enabled && !this.slots.has(id)) {
+        this.slotQueue.set(id, [{ text, ...(images ? { images } : {}), ...(entry ? { outboxId: entry.id } : {}) }]);
+        const turnId = this.reserveTurn(id);
+        const waitAbort = new AbortController();
+        this.slotWaitAborts.set(id, waitAbort);
+        this.note(`slot wait ${id}`);
+        void this.slots.semaphore!.acquire(waitAbort.signal).then(async (acquired) => {
+          if (this.slotWaitAborts.get(id) === waitAbort) this.slotWaitAborts.delete(id);
+          if (!acquired) return;
+          const entries = this.slotQueue.get(id) ?? [];
+          this.slotQueue.delete(id);
+          if (this.shuttingDown || record.archivedAt || entries.length === 0 || this.agents.get(id) !== record) {
+            this.slots.semaphore!.release();
+            this.afterRun(record);
+            return;
           }
-          this.afterRun(record);
-        }
-      });
-      this.runs.add(wait);
-      void wait.finally(() => this.runs.delete(wait));
-      return { turnId };
+          this.slots.claimAcquired(id);
+          try {
+            const current = this.live.get(id) ?? (await this.open(record, "resume"));
+            const combinedImages = entries.flatMap((e) => e.images ?? []);
+            const texts = entries.map((e) => e.text);
+            const outboxIds = entries.map((e) => e.outboxId).filter((v): v is string => Boolean(v));
+            await this.startRun(
+              record,
+              current,
+              texts.join("\n\n"),
+              combinedImages.length ? combinedImages : undefined,
+              texts,
+              outboxIds,
+            );
+          } catch (error) {
+            this.note(`${id} could not start its queued run: ${errorMessage(error)}`);
+            const reserved = this.reservedTurns.get(id);
+            if (reserved) {
+              this.reservedTurns.delete(id);
+              const outboxIds = entries.map((e) => e.outboxId).filter((v): v is string => Boolean(v));
+              this.failUnstarted(record, reserved, authHint(errorMessage(error)), entries.map((e) => e.text), outboxIds);
+            }
+            this.afterRun(record);
+          }
+        });
+        return { turnId };
+      }
+      const turnId = await this.startRun(record, live, text, images, [text], entry ? [entry.id] : []);
+      return turnId ? { turnId } : {};
+    } catch (error) {
+      rollbackEntry();
+      throw error;
     }
-    if (this.slots) this.holding.add(id);
-    const turnId = await this.startRun(record, live, text, images);
-    return turnId ? { turnId } : {};
+  }
+
+  private cancelSlotWait(id: string): boolean {
+    const controller = this.slotWaitAborts.get(id);
+    if (!controller) return false;
+    this.slotWaitAborts.delete(id);
+    controller.abort();
+    return true;
   }
 
   /** Takes the next turn id now; the next `agent_start` of this agent uses it. */
@@ -1541,49 +1505,69 @@ export class PiAgentHost {
     return turnId;
   }
 
-  /** Resolves with the turn id the prompt will run under; undefined when folded into a running turn. */
-  /** `parts`: the messages `text` joins (each one an outbox entry's text). */
-  private async startRun(record: AgentRecord, live: Live, text: string, images?: ImageAttachment[], parts = [text]): Promise<string | undefined> {
-    // The previous run may have ended its turn but not settled yet; a prompt now would collide.
+  /**
+   * Starts a Pi prompt and returns the turn id it runs under, or `undefined` if folded into a
+   * running turn via `followUp`. `parts` / `outboxIds` identify the messages joined into `text`.
+   */
+  private async startRun(
+    record: AgentRecord,
+    live: Live,
+    text: string,
+    images?: ImageAttachment[],
+    parts = [text],
+    outboxIds: string[] = [],
+  ): Promise<string | undefined> {
     const previous = this.activeRuns.get(record.id);
     if (previous) await previous;
     const piImages = images?.map((img) => ({ type: "image" as const, mimeType: img.mimeType, data: img.data }));
     if (live.session.isStreaming) {
+      if (outboxIds.length > 0) this.recordDispatchedOutbox(record.id, text, outboxIds);
       await live.session.followUp(text, piImages);
       return undefined;
     }
     const turnId = this.reservedTurns.get(record.id) ?? this.reserveTurn(record.id);
+    if (outboxIds.length > 0) this.recordDispatchedOutbox(record.id, text, outboxIds);
     const run = live.session
       .prompt(text, piImages ? { images: piImages } : undefined)
       .catch((error: unknown) => {
-        const message = authHint(errorText(error));
+        const message = authHint(errorMessage(error));
         this.note(`${record.id} prompt failed: ${message}`);
-        // Still reserved: it failed before `agent_start` (no auth, no model), so no `agent_end` follows.
         if (this.reservedTurns.get(record.id) === turnId) {
           this.reservedTurns.delete(record.id);
-          this.failUnstarted(record, turnId, message, parts);
+          this.failUnstarted(record, turnId, message, parts, outboxIds);
         }
       })
       .finally(() => this.afterRun(record));
     this.activeRuns.set(record.id, run);
-    this.runs.add(run);
-    void run.finally(() => this.runs.delete(run));
     return turnId;
   }
 
   /**
    * Ends a turn that never started (its prompt was refused) as failed, as `agent_end` would, and
-   * drops its messages from the outbox: re-sent at every start they would fail the same way again.
+   * drops its messages from the outbox so they are not replayed endlessly on restart.
    */
-  private failUnstarted(record: AgentRecord, turnId: string, message: string, texts: string[]): void {
+  private failUnstarted(record: AgentRecord, turnId: string, message: string, texts: string[], outboxIds: string[] = []): void {
     if (this.agents.get(record.id) !== record) return;
-    // One outbox entry per message, matched exactly: an unrelated short message that happens to be
-    // a substring of a failed one stays queued.
-    for (const text of texts) {
-      const at = record.outbox?.findIndex((entry) => entry.text === text) ?? -1;
-      if (at < 0) continue;
-      record.outbox = record.outbox!.filter((_, i) => i !== at);
-      this.markDirty(record.id);
+    if (outboxIds.length > 0) {
+      const drop = new Set(outboxIds);
+      if (record.outbox?.length) {
+        const before = record.outbox.length;
+        record.outbox = record.outbox.filter((entry) => !drop.has(entry.id));
+        if (record.outbox.length !== before) this.markDirty(record.id);
+      }
+      const dispatched = this.dispatchedOutbox.get(record.id);
+      if (dispatched?.length) {
+        const rest = dispatched.filter((d) => !d.ids.some((id) => drop.has(id)));
+        if (rest.length) this.dispatchedOutbox.set(record.id, rest);
+        else this.dispatchedOutbox.delete(record.id);
+      }
+    } else {
+      for (const text of texts) {
+        const at = record.outbox?.findIndex((entry) => entry.text === text) ?? -1;
+        if (at < 0) continue;
+        record.outbox = record.outbox!.filter((_, i) => i !== at);
+        this.markDirty(record.id);
+      }
     }
     const outcome: TurnOutcome = { kind: "failed", error: { message } };
     this.note(`turn.end ${record.id} ${turnId} failed (not started)`);
@@ -1596,20 +1580,23 @@ export class PiAgentHost {
     this.activeRuns.delete(record.id);
     const live = this.live.get(record.id);
     if (live?.session.isStreaming) return;
-    if (this.holding.delete(record.id)) this.slots?.release();
+    this.slots.release(record.id);
     // A message waiting for a slot keeps the agent "running" until its run starts.
     if (this.slotQueue.has(record.id)) return;
-    // The prompt ended without starting a turn: its reservation must not stamp a later one.
     this.reservedTurns.delete(record.id);
     if (record.status === "running") this.setStatus(record, "idle");
     this.touch(record);
-    for (const waiter of this.idleWaiters.get(record.id) ?? []) waiter.resolve();
-    this.idleWaiters.delete(record.id);
+    this.resolveIdleWaiters(record.id);
+  }
+
+  private resolveIdleWaiters(id: string): void {
+    for (const waiter of this.idleWaiters.get(id) ?? []) waiter.resolve();
+    this.idleWaiters.delete(id);
   }
 
   /** Turn slots in use (with `maxRunningTurns`). */
   slotsInUse(): number {
-    return this.holding.size;
+    return this.slots.inUse;
   }
 
   /** Agents with an open Pi session right now. */
@@ -1659,6 +1646,8 @@ export class PiAgentHost {
     });
   }
 
+  // ---------------------------------------------------------------- Pi event translation
+
   private onEvent(record: AgentRecord, event: AgentSessionEvent): void {
     this.lastActive.set(record.id, Date.now());
     switch (event.type) {
@@ -1670,7 +1659,7 @@ export class PiAgentHost {
         record.updatedAt = now();
         this.markDirty(record.id);
         this.indexDirty = true;
-        // At once: after a crash this is how the host knows the turn did not finish.
+        // Written immediately: after a crash this is how the host knows the turn did not finish.
         this.flush();
         this.emit({ type: "turn.started", agentId: record.id, turnId });
         this.fire("agent.turn.before", { agent: this.hookAgent(record), turnId });
@@ -1715,15 +1704,23 @@ export class PiAgentHost {
           const text = textOf(message);
           this.addTimeline(record, { type: "user_message", text });
           this.emit({ type: "message.end", agentId: record.id, turnId, role: "user", text });
-          // In the transcript now (messages that waited for a slot arrive joined into one).
-          if (record.outbox?.length) {
-            const before = record.outbox.length;
-            record.outbox = record.outbox.filter((entry) => !text.includes(entry.text));
-            if (record.outbox.length !== before) {
-              this.markDirty(record.id);
-              this.flush();
+          // Pi appends the message to the session JSONL synchronously right after emitting `message_end`:
+          // defer outbox removal to a microtask so the message is persisted in the JSONL before we drop it.
+          const matchedIds = this.consumeDispatchedOutbox(record.id, text);
+          queueMicrotask(() => {
+            if (this.agents.get(record.id) !== record || !record.outbox?.length) return;
+            if (matchedIds.length > 0) {
+              this.dropOutboxIds(record, matchedIds);
+            } else {
+              // Fallback for redelivered or externally injected outbox entries: remove exactly one exact-text match.
+              const at = record.outbox.findIndex((entry) => entry.text === text);
+              if (at >= 0) {
+                record.outbox = record.outbox.filter((_, i) => i !== at);
+                this.markDirty(record.id);
+                this.flush();
+              }
             }
-          }
+          });
         }
         break;
       }
@@ -1745,17 +1742,20 @@ export class PiAgentHost {
       case "tool_execution_start": {
         const start = event as { toolCallId?: string; toolName: string; args?: Json };
         this.addTimeline(record, timelineToolItem(start.toolName, start.args ?? {}));
-        this.emit({
-          type: "tool.start",
-          agentId: record.id,
-          turnId: record.activeTurn?.turnId ?? null,
-          callId: start.toolCallId ?? "",
-          toolName: start.toolName,
-          args: structuredClone(start.args ?? {}),
-        });
+        if (this.eventListeners.size > 0) {
+          this.emit({
+            type: "tool.start",
+            agentId: record.id,
+            turnId: record.activeTurn?.turnId ?? null,
+            callId: start.toolCallId ?? "",
+            toolName: start.toolName,
+            args: structuredClone(start.args ?? {}),
+          });
+        }
         break;
       }
       case "tool_execution_end": {
+        if (this.eventListeners.size === 0) break;
         const end = event as {
           toolCallId?: string;
           toolName: string;
@@ -1787,9 +1787,10 @@ export class PiAgentHost {
         break;
       }
       case "agent_end": {
+        // Pi emits `agent_end` with `willRetry: true` before automatic 429/5xx retries: do not end the turn prematurely.
+        if ((event as { willRetry?: boolean }).willRetry === true) break;
         const turnId = record.activeTurn?.turnId ?? null;
-        const messages = (event as { messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }> })
-          .messages ?? [];
+        const messages = (event as { messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }> }).messages ?? [];
         const last = messages.findLast((m) => m.role === "assistant");
         let outcome: TurnOutcome = { kind: "completed" };
         if (last?.stopReason === "aborted") outcome = { kind: "canceled", reason: "interrupted" };
@@ -1806,13 +1807,22 @@ export class PiAgentHost {
     }
   }
 
+  private consumeDispatchedOutbox(agentId: string, text: string): string[] {
+    const queue = this.dispatchedOutbox.get(agentId);
+    if (!queue?.length) return [];
+    const idx = queue.findIndex((item) => item.text === text);
+    if (idx < 0) return [];
+    const [matched] = queue.splice(idx, 1);
+    if (queue.length === 0) this.dispatchedOutbox.delete(agentId);
+    return matched!.ids;
+  }
+
   private addTimeline(record: AgentRecord, item: Json): void {
     const entry: TimelineEntry = { turnId: record.activeTurn?.turnId ?? null, item };
     const list = this.timelines.get(record.id) ?? [];
     list.push(entry);
     if (list.length > TIMELINE_LIMIT) list.splice(0, list.length - TIMELINE_LIMIT);
     this.timelines.set(record.id, list);
-    // Written with the next flush, as before (no save of its own).
     this.markDirty(record.id);
     this.emit({ type: "timeline", agentId: record.id, turnId: entry.turnId, item });
   }
@@ -1824,16 +1834,20 @@ export class PiAgentHost {
     return lastTurn ? list.filter((entry) => entry.turnId === lastTurn) : list.slice(-1);
   }
 
-  async archive(id: string): Promise<{ archivedAt: string }> {
+  // ---------------------------------------------------------------- archive, delete, close, prune, shutdown
+
+  archive(id: string): Promise<{ archivedAt: string }> {
+    return this.inOrder(id, () => this.archiveNow(id));
+  }
+
+  private async archiveNow(id: string): Promise<{ archivedAt: string }> {
     const record = this.require(id);
     if (record.archivedAt) return { archivedAt: record.archivedAt };
     record.archivedAt = now();
-    await this.close(id, true);
+    this.cancelSlotWait(id);
+    await this.close(id, "archived");
     this.setStatus(record, "closed");
-    this.timelines.delete(id);
-    this.extraTools.delete(id);
-    this.extraExtensions.delete(id);
-    this.mcpServers.delete(id);
+    this.evictAgentRuntime(id, { keepDirty: true });
     record.outbox = [];
     record.updatedAt = now();
     this.markDirty(id);
@@ -1860,48 +1874,29 @@ export class PiAgentHost {
 
   /** Stops the session and removes the agent for good: its record, timeline and own session file. */
   delete(id: string): Promise<{ deleted: boolean }> {
-    // In line with sends: one arriving mid-delete must not reopen a session for a vanishing record.
     return this.inOrder(id, () => this.deleteNow(id));
   }
 
   private async deleteNow(id: string): Promise<{ deleted: boolean }> {
     const record = this.agents.get(id);
     if (!record) return { deleted: false };
-    await this.close(id, true);
+    this.cancelSlotWait(id);
+    await this.close(id, "deleted");
     this.setStatus(record, "closed");
     // Can throw (e.g. a locked file on Windows): the agent then stays and the caller may retry.
-    rmSync(path.join(this.stateDir, "agents", `${id}.json`), { force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(path.join(this.agentsDir, `${id}.json`), { force: true, maxRetries: 5, retryDelay: 50 });
     const agent = this.hookAgent(record);
-    // Off every map: a late `afterRun` or flush finds no record to write back.
     this.agents.delete(id);
-    this.dirtyAgents.delete(id);
-    this.timelines.delete(id);
-    this.extraTools.delete(id);
-    this.extraExtensions.delete(id);
-    this.mcpServers.delete(id);
-    this.lastActive.delete(id);
-    this.slotQueue.delete(id);
-    this.reservedTurns.delete(id);
-    for (const waiter of this.idleWaiters.get(id) ?? []) waiter.resolve();
-    this.idleWaiters.delete(id);
+    this.evictAgentRuntime(id);
     this.interrupted = this.interrupted.filter((t) => t.id !== id);
     this.indexDirty = true;
     this.flush();
-    // `close` aborted the run: let it settle (bounded) before its session file goes.
-    const run = this.activeRuns.get(id);
-    if (run) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([run.catch(() => undefined), new Promise((resolve) => (timer = setTimeout(resolve, DELETE_DRAIN_MS)))]);
-      clearTimeout(timer);
-    }
-    if (this.holding.delete(id)) this.slots?.release();
-    const sessions = path.join(this.options.dataDir, "sessions");
-    if (record.sessionFile && isInside(record.sessionFile, sessions) && ![...this.agents.values()].some((a) => a.sessionFile === record.sessionFile)) {
-      try {
-        rmSync(record.sessionFile, { force: true, maxRetries: 5, retryDelay: 50 });
-      } catch (error) {
-        this.note(`delete ${id}: session file left behind (${errorText(error)})`);
-      }
+    await this.drainActiveRun(id);
+    this.slots.release(id);
+    try {
+      removeUnreferencedSessionFile(record.sessionFile, path.join(this.options.dataDir, "sessions"), this.agents.values());
+    } catch (error) {
+      this.note(`delete ${id}: session file left behind (${errorMessage(error)})`);
     }
     this.note(`delete ${id}`);
     this.emit({ type: "deleted", agentId: id });
@@ -1909,40 +1904,78 @@ export class PiAgentHost {
     return { deleted: true };
   }
 
+  private async drainActiveRun(id: string): Promise<void> {
+    const run = this.activeRuns.get(id);
+    if (!run) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([run.catch(() => undefined), new Promise((resolve) => (timer = setTimeout(resolve, DELETE_DRAIN_MS)))]);
+    clearTimeout(timer);
+  }
+
+  /** Clears all transient per-agent maps in one place so archive/delete/prune/rollback never drift. */
+  private evictAgentRuntime(id: string, options?: { keepDirty?: boolean }): void {
+    if (!options?.keepDirty) this.dirtyAgents.delete(id);
+    this.timelines.delete(id);
+    this.extraTools.delete(id);
+    this.extraExtensions.delete(id);
+    this.mcpServers.delete(id);
+    this.lastActive.delete(id);
+    this.slotQueue.delete(id);
+    this.dispatchedOutbox.delete(id);
+    this.reservedTurns.delete(id);
+    this.slots.release(id);
+    this.resolveIdleWaiters(id);
+  }
+
   /** Stops the agent's session; pending requests end as denied. */
-  private async close(id: string, archived: boolean): Promise<void> {
-    // An open in flight would leave a session behind the close: let it land, then close it. Not for
-    // archive/delete (`archived`): that open disposes its own session once it sees them, and waiting
-    // here would hang them on a slow `agent.open.before` hook.
-    if (!archived) await this.opening.get(id)?.catch(() => undefined);
+  private async close(id: string, reason: CloseReason): Promise<void> {
+    const terminal = reason !== "closed";
+    // For non-terminal close, let an in-flight open finish before closing it; archive/delete let
+    // `openNow` dispose its own session so a slow `agent.open.before` hook never hangs them.
+    if (!terminal) await this.opening.get(id)?.catch(() => undefined);
     const live = this.live.get(id);
     if (!live) return;
     this.live.delete(id);
     this.sessionCwds.delete(live.session.sessionId);
     this.sessionPromptBases.delete(live.session.sessionId);
     const record = this.require(id);
-    for (const [requestId, resolve] of live.waiting) {
-      const response = { behavior: "deny" as const, message: archived ? "The agent was archived." : "The session closed." };
-      resolve(response);
-      live.waiting.delete(requestId);
-      this.emit({ type: "permission.resolved", agentId: id, requestId, response: { ...response, cancelled: true } });
-    }
+    const message =
+      reason === "archived" ? "The agent was archived." : reason === "deleted" ? "The agent was deleted." : "The session closed.";
+    const pendingEntries = [...live.waiting.entries()];
+    // Clear `pendingPermissions` BEFORE emitting `permission.resolved` so listeners reading `host.info(id)` see consistent state.
     record.pendingPermissions = [];
     this.markDirty(id);
+    for (const [requestId, resolve] of pendingEntries) {
+      const response = { behavior: "deny" as const, message };
+      resolve(response);
+      const resolution = { ...response, cancelled: true, reason };
+      this.emit({ type: "permission.resolved", agentId: id, requestId, response: resolution });
+      this.fire("agent.permission.after", { agent: this.hookAgent(record), requestId, resolution });
+    }
     if (live.session.isStreaming) await live.session.abort().catch(() => undefined);
     live.unsubscribe();
     await disposeSession(live.session, Boolean(live.bound));
-    if (!archived) {
+    if (!terminal) {
       this.emit({ type: "closed", agentId: id });
       this.fire("agent.close.after", { agent: this.hookAgent(record) });
     }
   }
 
-  /** A turn runs, waits for approval or for a slot: closing the session now would cut it. */
+  /** A turn runs, compacts, opens, waits for approval or for a slot: closing the session now would cut it. */
   private busy(id: string): boolean {
     const record = this.require(id);
-    return Boolean(this.live.get(id)?.session.isStreaming) || record.status === "running" || record.pendingPermissions.length > 0 ||
-      this.slotQueue.has(id) || this.holding.has(id) || this.activeRuns.has(id);
+    const live = this.live.get(id);
+    const isCompacting = Boolean((live?.session as { isCompacting?: boolean } | undefined)?.isCompacting);
+    return (
+      Boolean(live?.session.isStreaming) ||
+      isCompacting ||
+      this.opening.has(id) ||
+      record.status === "running" ||
+      record.pendingPermissions.length > 0 ||
+      this.slotQueue.has(id) ||
+      this.slots.has(id) ||
+      this.activeRuns.has(id)
+    );
   }
 
   /** Closes sessions idle longer than `idleCloseMs`; the record stays and reopens on the next send. */
@@ -1950,23 +1983,31 @@ export class PiAgentHost {
     const limit = this.options.idleCloseMs ?? 0;
     if (limit <= 0) return [];
     const closed: string[] = [];
-    for (const [id, live] of [...this.live]) {
+    for (const id of [...this.live.keys()]) {
       const record = this.agents.get(id);
       if (!record || this.busy(id)) continue;
       if (Date.now() - (this.lastActive.get(id) ?? 0) < limit) continue;
-      await this.close(id, false);
-      this.setStatus(record, "closed");
-      this.touch(record);
-      this.note(`idle-close ${id}`);
-      closed.push(id);
+      const didClose = await this.inOrder(id, async () => {
+        const current = this.agents.get(id);
+        if (!current || !this.live.has(id) || this.busy(id)) return false;
+        if (Date.now() - (this.lastActive.get(id) ?? 0) < limit) return false;
+        await this.close(id, "closed");
+        this.lastActive.delete(id);
+        this.setStatus(current, "closed");
+        this.touch(current);
+        this.note(`idle-close ${id}`);
+        return true;
+      });
+      if (didClose) closed.push(id);
     }
     return closed;
   }
 
   /**
-   * Drops archived agents past `archivedRetentionMs` and, oldest first, past `maxArchivedAgents`:
-   * their record, timeline and file. An agent something still refers to stays: outbox entries, an
-   * undelivered hook, an interrupted turn, or a child that is not archived. Returns the dropped ids.
+   * Drops archived agents older than `archivedRetentionMs` and the oldest past `maxArchivedAgents`,
+   * along with their state and session files. Never drops an agent that is still open, has an
+   * outbox, is referenced by a pending journal entry or interrupted turn, or is an ancestor of an
+   * active or referenced agent.
    */
   pruneArchived(nowMs = Date.now()): string[] {
     const maxAge = this.options.archivedRetentionMs ?? 30 * DAY_MS;
@@ -1981,7 +2022,6 @@ export class PiAgentHost {
       ...this.interrupted.map((t) => t.id),
       ...this.journal.map((e) => (e.payload as { agent?: { id?: string } } | null)?.agent?.id ?? ""),
     ]);
-    // Ancestors of every agent that is not archived, journaled or interrupted stay too (up to the root).
     const protectedIds = new Set<string>([
       ...[...this.agents.values()].filter((a) => !a.archivedAt).map((a) => a.id),
       ...referenced,
@@ -1993,27 +2033,37 @@ export class PiAgentHost {
         referenced.add(parent);
       }
     }
+    // Pre-compute sessionFile reference counts in O(A) so pruning does not scan all agents per item.
+    const sessionRefCounts = new Map<string, number>();
+    for (const a of this.agents.values()) {
+      if (a.sessionFile) sessionRefCounts.set(a.sessionFile, (sessionRefCounts.get(a.sessionFile) ?? 0) + 1);
+    }
+    const sessionsDir = path.join(this.options.dataDir, "sessions");
     const pruned: string[] = [];
     for (const record of archived) {
       const expired = maxAge > 0 && nowMs - Date.parse(record.archivedAt!) > maxAge;
-      if (!expired && excess <= 0) break; // Sorted oldest first: the rest are newer and within the cap.
+      if (!expired && excess <= 0) break;
       if (
-        record.status !== "closed" || this.live.has(record.id) || record.outbox?.length || referenced.has(record.id) ||
-        this.activeRuns.has(record.id) || this.slotQueue.has(record.id) || this.holding.has(record.id)
-      ) continue;
-      // Files first: a failed removal leaves the record, and the next prune retries.
-      rmSync(path.join(this.stateDir, "agents", `${record.id}.json`), { force: true });
-      const sessions = path.join(this.options.dataDir, "sessions");
-      if (record.sessionFile && isInside(record.sessionFile, sessions) && ![...this.agents.values()].some((a) => a !== record && a.sessionFile === record.sessionFile)) {
-        rmSync(record.sessionFile, { force: true });
+        record.status !== "closed" ||
+        this.live.has(record.id) ||
+        record.outbox?.length ||
+        referenced.has(record.id) ||
+        this.activeRuns.has(record.id) ||
+        this.slotQueue.has(record.id) ||
+        this.slots.has(record.id)
+      ) {
+        continue;
+      }
+      rmSync(path.join(this.agentsDir, `${record.id}.json`), { force: true, maxRetries: 5, retryDelay: 50 });
+      if (record.sessionFile) {
+        const count = (sessionRefCounts.get(record.sessionFile) ?? 1) - 1;
+        sessionRefCounts.set(record.sessionFile, count);
+        if (count <= 0) {
+          removeUnreferencedSessionFile(record.sessionFile, sessionsDir, [], record);
+        }
       }
       this.agents.delete(record.id);
-      this.timelines.delete(record.id);
-      this.extraTools.delete(record.id);
-      this.extraExtensions.delete(record.id);
-      this.mcpServers.delete(record.id);
-      this.lastActive.delete(record.id);
-      this.dirtyAgents.delete(record.id);
+      this.evictAgentRuntime(record.id);
       pruned.push(record.id);
       excess -= 1;
     }
@@ -2025,15 +2075,30 @@ export class PiAgentHost {
     return pruned;
   }
 
-  /** Host shutdown: sessions closed, records saved. Pending requests end as denied. */
+  /** Host shutdown: cancels queued waits, drains in-flight opens, closes all sessions, flushes state. */
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    this.shutdownAbort.abort();
     clearInterval(this.idleSweep);
     clearInterval(this.pruneTimer);
-    // At once: stuck MCP servers then share one dispose timeout instead of adding theirs up.
+    clearTimeout(this.saveTimer);
+    clearTimeout(this.retrySaveTimer);
+    this.saveTimer = undefined;
+    this.retrySaveTimer = undefined;
+    for (const id of [...this.slotWaitAborts.keys()]) this.cancelSlotWait(id);
+    // Drain in-flight opens (bounded) so sessions finishing setup are disposed instead of leaking MCP servers.
+    if (this.opening.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...this.opening.values()]),
+        new Promise((resolve) => (timer = setTimeout(resolve, SHUTDOWN_OPEN_DRAIN_MS))),
+      ]);
+      clearTimeout(timer);
+    }
     await Promise.allSettled(
       [...this.live.keys()].map(async (id) => {
         const record = this.agents.get(id);
-        await this.close(id, false);
+        await this.close(id, "closed");
         if (record && record.status !== "closed") this.setStatus(record, "idle");
       }),
     );
@@ -2042,32 +2107,25 @@ export class PiAgentHost {
 
   // ---------------------------------------------------------------- persistence
 
-  // Layout: state/index.json (counters, workspaces, hook journal) and state/agents/<id>.json (one
-  // record and its timeline). A flush writes only the agents marked dirty, and the index when it changed.
-  private get stateDir(): string {
-    return path.join(this.options.dataDir, "state");
-  }
-
-  /** Agents whose record or timeline changed since the last flush. */
-  private readonly dirtyAgents = new Set<string>();
-  /** Counters, workspaces, journal or interrupted turns changed since the last flush (true: first flush writes it). */
-  private indexDirty = true;
-
   private markDirty(id: string): void {
     this.dirtyAgents.add(id);
   }
 
-  /** Coalesces writes; `shutdown` flushes. A kill -9 may lose the last SAVE_DELAY_MS of changes. */
+  /** Coalesces writes; `shutdown` flushes. A kill -9 may lose up to `SAVE_DELAY_MS` of non-critical updates. */
   private save(): void {
-    if (this.saveTimer) return;
+    if (this.saveTimer || this.shuttingDown) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = undefined;
       try {
         this.flush();
       } catch (error) {
-        // A timer has no caller to throw to: what did not get written stays dirty and is retried.
-        this.note(`save failed: ${errorText(error)}; retrying`);
-        setTimeout(() => this.save(), SAVE_RETRY_MS).unref?.();
+        this.note(`save failed: ${errorMessage(error)}; retrying`);
+        clearTimeout(this.retrySaveTimer);
+        this.retrySaveTimer = setTimeout(() => {
+          this.retrySaveTimer = undefined;
+          this.save();
+        }, SAVE_RETRY_MS);
+        this.retrySaveTimer.unref?.();
       }
     }, SAVE_DELAY_MS);
   }
@@ -2075,143 +2133,42 @@ export class PiAgentHost {
   flush(): void {
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
-    const agentsDir = path.join(this.stateDir, "agents");
-    mkdirSync(agentsDir, { recursive: true });
-    // The index first: a crash between the two writes must never leave an agent file ahead of the
-    // index's `interrupted`/journal (a restart would then see status "closed" and never resume it);
-    // an index ahead of an agent file is the safe side (load() raises the counters from the files).
-    if (this.indexDirty) {
-      writeAtomic(
-        path.join(this.stateDir, "index.json"),
-        JSON.stringify({
-          version: 2,
-          nextId: this.nextId,
-          nextTurn: this.nextTurn,
-          nextRequest: this.nextRequest,
-          nextJournal: this.nextJournal,
-          workspaces: Object.fromEntries(this.workspaces),
-          journal: this.journal,
-          // Turns the daemon died in that `recover()` has not ended or resumed yet.
-          interrupted: this.interrupted,
-        }),
-      );
-      this.indexDirty = false;
-    }
-    for (const id of [...this.dirtyAgents]) {
-      const record = this.agents.get(id);
-      // Off the set only once written: a failed write is retried by the next flush.
-      if (record) writeAtomic(path.join(agentsDir, `${id}.json`), JSON.stringify({ record, timeline: this.timelines.get(id) ?? [] }));
-      this.dirtyAgents.delete(id);
-    }
-  }
-
-  /** A state file's JSON; a corrupt one is moved aside to `<file>.<ms>.corrupt` (undefined) rather than stopping the start. */
-  private readState(file: string): any {
-    const text = readFileSync(file, "utf8");
-    try {
-      return JSON.parse(text);
-    } catch (error) {
-      const aside = `${file}.${Date.now()}.corrupt`;
-      renameSync(file, aside);
-      this.note(`state: ${file} is not valid JSON (${errorText(error)}); moved to ${aside}`);
-      return undefined;
-    }
+    const out = flushHostState({
+      stateDir: this.stateDir,
+      agentsDir: this.agentsDir,
+      counters: {
+        nextId: this.nextId,
+        nextTurn: this.nextTurn,
+        nextRequest: this.nextRequest,
+        nextJournal: this.nextJournal,
+      },
+      workspaces: this.workspaces,
+      journal: this.journal,
+      interrupted: this.interrupted,
+      agents: this.agents,
+      timelines: this.timelines,
+      dirtyAgents: this.dirtyAgents,
+      indexDirty: this.indexDirty,
+    });
+    this.indexDirty = out.indexDirty;
   }
 
   /** Records survive a restart; sessions reopen lazily, a turn that was running is over. */
   private load(): void {
-    const legacy = path.join(this.options.dataDir, "agents.json");
-    const indexFile = path.join(this.stateDir, "index.json");
-    let index: any;
-    let agents: AgentRecord[] = [];
-    let timelines: Record<string, TimelineEntry[]> = {};
-    let migrated = false;
-    /** The index was corrupt and moved aside: a new one is written before anything else happens. */
-    let rebuiltIndex = false;
-    const agentsDir = path.join(this.stateDir, "agents");
-    const agentFiles = existsSync(agentsDir) ? readdirSync(agentsDir).filter((name) => name.endsWith(".json")) : [];
-    // Agent files without an index (it was lost): rebuild the index from them, never start empty
-    // and hand out `agent-1` over an existing agent.
-    if (existsSync(indexFile) || agentFiles.length > 0) {
-      if (existsSync(indexFile)) {
-        index = this.readState(indexFile);
-        const counter = (v: unknown) => Number.isInteger(v) && (v as number) >= 1;
-        if (index !== undefined && !(index && typeof index === "object" && !Array.isArray(index) && counter(index.nextId) && counter(index.nextTurn) && counter(index.nextRequest))) {
-          const aside = `${indexFile}.${Date.now()}.corrupt`;
-          renameSync(indexFile, aside);
-          this.note(`state: ${indexFile} is not a valid index; moved to ${aside}`);
-          index = undefined;
-        }
-      } else {
-        this.note(`state: ${indexFile} is missing; rebuilding it from ${agentFiles.length} agent file(s)`);
-      }
-      if (index === undefined) {
-        // Counters lost: start them past anything an earlier run can have handed out (epoch ms),
-        // so no agent (also a deleted one's), turn, request or hook id is ever reused.
-        const fresh = Date.now();
-        index = { nextId: fresh, nextTurn: fresh, nextRequest: fresh, nextJournal: fresh };
-        this.indexDirty = true;
-        rebuiltIndex = true;
-      }
-      for (const name of agentFiles) {
-        const state = this.readState(path.join(agentsDir, name)) as { record?: AgentRecord; timeline?: TimelineEntry[] } | undefined;
-        if (!state?.record?.id) continue;
-        agents.push(state.record);
-        timelines[state.record.id] = state.timeline ?? [];
-      }
-    } else if (existsSync(legacy)) {
-      // One file with everything (the first layout): read it, the next flush writes the new one.
-      index = JSON.parse(readFileSync(legacy, "utf8"));
-      agents = index.agents;
-      timelines = index.timelines ?? {};
-      renameSync(legacy, `${legacy}.migrated`);
-      migrated = true;
-    } else {
-      return;
-    }
-    this.nextId = index.nextId;
-    this.nextTurn = index.nextTurn;
-    this.nextRequest = index.nextRequest;
-    // An agent file written just before a crash may be ahead of the index.
-    for (const agent of agents) {
-      const n = Number(/^agent-(\d+)$/.exec(agent.id)?.[1]);
-      if (Number.isInteger(n) && n >= this.nextId) this.nextId = n + 1;
-    }
-    for (const [id, cwd] of Object.entries((index.workspaces ?? {}) as Record<string, string>)) {
-      this.workspaces.set(id, cwd);
-    }
-    this.journal = index.journal ?? [];
-    this.nextJournal = index.nextJournal ?? 1;
-    // Left by a start that crashed during `recover()`; a turn found running below replaces its entry.
-    this.interrupted = Array.isArray(index.interrupted) ? index.interrupted : [];
-    for (const agent of agents) {
-      const before = JSON.stringify(agent);
-      agent.thinkingOptionId ??= null;
-      // Empty strings mean no parent.
-      agent.parentId = agent.parentId || null;
-      // A turn the daemon died in: `recover()` ends or resumes it.
-      if (!agent.archivedAt && (agent.activeTurn || agent.status === "running")) {
-        this.interrupted = this.interrupted.filter((t) => t.id !== agent.id);
-        this.interrupted.push({
-          id: agent.id,
-          turnId: agent.activeTurn?.turnId ?? null,
-          waitingOn: agent.pendingPermissions.map((p) => p.title || p.name),
-        });
-      }
-      // Sessions are not open after a start; they open on the next send.
-      agent.status = "closed";
-      agent.activeTurn = null;
-      agent.pendingPermissions = [];
-      this.agents.set(agent.id, agent);
-      // Only records the load changed are rewritten; the rest stay as they are on disk.
-      if (migrated || JSON.stringify(agent) !== before) this.markDirty(agent.id);
-    }
-    for (const [id, entries] of Object.entries(timelines)) {
-      if (this.agents.has(id) && !this.agents.get(id)!.archivedAt) this.timelines.set(id, entries);
-    }
-    // Written now: a crash before the first save must not leave only `agents.json.migrated`, or no
-    // index at all (the next start would see no agents and hand out agent-1 over an existing file).
-    if (migrated || rebuiltIndex) this.flush();
+    const loaded = loadHostState(this.options.dataDir, (line) => this.note(line));
+    this.nextId = loaded.counters.nextId;
+    this.nextTurn = loaded.counters.nextTurn;
+    this.nextRequest = loaded.counters.nextRequest;
+    this.nextJournal = loaded.counters.nextJournal;
+    for (const [k, v] of loaded.workspaces) this.workspaces.set(k, v);
+    this.journal = loaded.journal;
+    this.interrupted = loaded.interrupted;
+    this.orphanedPermissions = loaded.orphanedPermissions;
+    for (const [id, agent] of loaded.agents) this.agents.set(id, agent);
+    for (const [id, entries] of loaded.timelines) this.timelines.set(id, entries);
+    for (const id of loaded.dirtyAgents) this.dirtyAgents.add(id);
+    this.indexDirty = loaded.indexDirty;
+    if (loaded.needsImmediateFlush) this.flush();
   }
 }
 
@@ -2250,75 +2207,4 @@ export function createAgentApi(host: PiAgentHost): AgentApi {
     workspaceOf: (cwd) => host.workspaceOf(cwd),
     modes: AGENT_MODES,
   };
-}
-
-function isPlain(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-/** `over` wins; nested plain objects merge, everything else is replaced. */
-export function deepMerge(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...base };
-  for (const [key, value] of Object.entries(over)) {
-    out[key] = isPlain(value) && isPlain(out[key]) ? deepMerge(out[key] as Record<string, unknown>, value) : value;
-  }
-  return out;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** A counting semaphore; waiters are served in order. */
-export class Semaphore {
-  private free: number;
-  private readonly waiters: Array<() => void> = [];
-
-  constructor(size: number) {
-    this.free = size;
-  }
-
-  /** Resolves true once a slot is held, or false if `signal` aborts first (no slot taken). */
-  acquire(signal?: AbortSignal): Promise<boolean> {
-    if (signal?.aborted) return Promise.resolve(false);
-    if (this.free > 0) {
-      this.free -= 1;
-      return Promise.resolve(true);
-    }
-    return new Promise((resolve) => {
-      const grant = () => {
-        signal?.removeEventListener("abort", onAbort);
-        resolve(true);
-      };
-      const onAbort = () => {
-        const at = this.waiters.indexOf(grant);
-        if (at >= 0) this.waiters.splice(at, 1);
-        resolve(false);
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.waiters.push(grant);
-    });
-  }
-
-  release(): void {
-    const next = this.waiters.shift();
-    if (next) next();
-    else this.free += 1;
-  }
-}
-
-/** Write, then rename into place. Retried briefly on EPERM/EBUSY/EACCES (Windows: a scanner or indexer holding the file). */
-export function writeAtomic(file: string, text: string): void {
-  const tmp = `${file}.tmp`;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      writeFileSync(tmp, text);
-      renameSync(tmp, file);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
-    }
-  }
 }

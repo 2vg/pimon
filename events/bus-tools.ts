@@ -8,11 +8,8 @@ import type { RuleFiles } from "./rule-files.ts";
 import { RuleSchema } from "./rules.ts";
 import { isTopicPattern } from "./topic.ts";
 
-/**
- * Topics only the daemon publishes: agent lifecycle, the bus itself, state changes, schedules,
- * timers, outside sources and peer bridges. Plugins reserve their own on top (`EventApi.reserveTopics`).
- */
-export const CORE_RESERVED_TOPICS = ["agent/", "bus/", "state/", "schedule/", "timer/", "source/", "webhook/", "peer/"];
+import { CORE_RESERVED_TOPICS } from "../shared/constants.ts";
+export { CORE_RESERVED_TOPICS };
 const MAX_EVENT_TEXT = 2_000;
 
 /** Plain unknown (no transform) so the schema survives JSON Schema conversion; cast in execute. */

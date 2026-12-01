@@ -13,97 +13,63 @@
 // Crash-only: one daemon per home (`$PIMON_HOME/daemon.lock`), and a startup error or an uncaught
 // exception logs and exits non-zero, for a supervisor to restart it. The lock and the port are taken
 // before anything is recovered, so a second daemon fails before it re-delivers or kills anything.
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { z } from "zod";
 import { createEventLayer } from "../events/index.ts";
 import type { BusEvent } from "../events/bus.ts";
+import { ScheduleInputError } from "../events/scheduler.ts";
 import type { RouteRegistrar, RouteRequest, RouteResponse } from "../events/sources.ts";
 import { isTopicPattern, topicMatches } from "../events/topic.ts";
-import { ScheduleInputError } from "../events/scheduler.ts";
-import { z } from "zod";
 import { AgentConflictError, AgentInputError, createAgentApi, deepMerge, PiAgentHost } from "../host/pi-agent-host.ts";
 import { type Brain, registerScripted } from "../host/scripted-models.ts";
 import { DEFAULT_PORT, defaultPimonHome, isLoopbackHost, parsePort, PimonClientError } from "../sdk/client-node.ts";
-import { type McpServerSpec, PLUGIN_API_VERSION, PLUGIN_SDK_VERSION, SYSTEM_PROMPT_BASES } from "../sdk/plugin.ts";
+import { PLUGIN_API_VERSION, PLUGIN_SDK_VERSION } from "../sdk/plugin.ts";
+import { RESERVED_PLUGIN_ROUTE_SEGMENTS } from "../shared/constants.ts";
+import { errorMessage, PimonError } from "../shared/errors.ts";
+import {
+  AddPluginBody,
+  body,
+  bodyOf,
+  CreateAgentBody,
+  createTokenChecker,
+  epochParam,
+  EVENT_LOG_MAX,
+  globMatch,
+  HttpError,
+  intParam,
+  MAX_BODY_BYTES,
+  MAX_WEBHOOK_BODY_BYTES,
+  openSse as openSseStream,
+  parseWebhookPort,
+  partialMatch,
+  PermissionBody,
+  readBody,
+  REPLAY_LIMIT,
+  send,
+  SendBody,
+  TooLarge,
+  UpdateAgentBody,
+  zodMessage,
+} from "./http-protocol.ts";
 import { acquireLock } from "./lock.ts";
+import { createDaemonLogger } from "./logger.ts";
 import { PeerManager } from "./peers.ts";
 import { createPluginRuntime, PluginManager, toModelInfo } from "./plugin-loader.ts";
 import { parseThinkingLevel, readSettings } from "./settings.ts";
 
-const home = defaultPimonHome();
-// Owner only: the token, auth.json and every agent's sessions live here.
-mkdirSync(home, { recursive: true, mode: 0o700 });
-if (process.platform !== "win32") chmodSync(home, 0o700);
-const settingsFile = path.join(home, "settings.json");
-const settings = readSettings(settingsFile);
-// `||`, not `??`: an empty variable means unset (an empty host would bind every interface, port 0 a random one).
-const bindHost = process.env.PIMON_HOST || settings.host || "127.0.0.1";
-const port = process.env.PIMON_PORT ? parsePort(process.env.PIMON_PORT, "PIMON_PORT") : (settings.port ?? DEFAULT_PORT);
-const allowRemote = settings.allowRemote === true || process.env.PIMON_ALLOW_REMOTE === "1";
-if (!isLoopbackHost(bindHost) && !allowRemote) {
-  throw new Error(
-    `Refusing to listen on ${bindHost}: the API token grants full control of every agent (shell and file access). ` +
-      `Set "allowRemote": true in ${settingsFile}, PIMON_ALLOW_REMOTE=1 or pass --allow-remote to expose it.`,
-  );
-}
-const thinkingLevel = process.env.PIMON_THINKING ? parseThinkingLevel(process.env.PIMON_THINKING, "PIMON_THINKING") : settings.thinkingLevel;
-
-const nodeIdFile = path.join(home, "node-id");
-if (!existsSync(nodeIdFile)) writeFileSync(nodeIdFile, randomUUID(), { mode: 0o600 });
-const nodeId = readFileSync(nodeIdFile, "utf8").trim();
-const nodeName =
-  process.env.PIMON_NODE_NAME ??
-  (typeof settings.nodeName === "string" && settings.nodeName.trim() ? settings.nodeName.trim() : os.hostname());
-
-// The log goes to $PIMON_HOME/logs/daemon.log and, best effort, to stdout. Writing the log must
-// never throw: a closed stdout (the parent went away) once hung the shutdown on EPIPE.
-mkdirSync(path.join(home, "logs"), { recursive: true });
-const logPath = path.join(home, "logs", "daemon.log");
-/** At start, a log past this size moves to `daemon.log.1` (replacing the previous one). */
-const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
-try {
-  if (statSync(logPath).size > LOG_ROTATE_BYTES) renameSync(logPath, `${logPath}.1`);
-} catch {
-  // No log yet, or it cannot be moved (held open on Windows): keep appending.
-}
-const logFile = createWriteStream(logPath, { flags: "a" });
-logFile.on("error", () => {});
-let stdoutOpen = true;
-process.stdout.on("error", () => {
-  stdoutOpen = false;
-});
-function log(line: string): void {
-  const stamped = `${new Date().toISOString()} ${line}\n`;
-  logFile.write(stamped);
-  if (!stdoutOpen) return;
-  try {
-    process.stdout.write(stamped);
-  } catch {
-    stdoutOpen = false;
-  }
-}
+const logger = createDaemonLogger();
+const { log, fatal } = logger;
 
 let lock: { release(): void } | undefined;
 // The lock goes last, as the process ends: until then this daemon still holds the port and may run turns.
 process.on("exit", () => lock?.release());
-let exiting = false;
-/** Logs and exits non-zero; the state on disk is what a restart recovers from. */
-function fatal(what: string, error: unknown): void {
-  // Non-zero whatever ends the process from here on (also a second fatal, or a shutdown racing it).
-  process.exitCode = 1;
-  if (exiting) return;
-  exiting = true;
-  log(`fatal: ${what}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
-  if (logFile.destroyed || logFile.writableEnded) process.exit(1);
-  logFile.end(() => process.exit(1));
-  setTimeout(() => process.exit(1), 2000).unref();
-}
 
 let uncaught = 0;
 // Also a startup error (lock held, port taken, bad settings): a throw at the top level arrives here.
@@ -114,14 +80,48 @@ process.on("unhandledRejection", (error) => {
   log(`unhandledRejection: ${error instanceof Error ? error.stack : String(error)}`);
 });
 
-lock = acquireLock(path.join(home, "daemon.lock"));
+const home = defaultPimonHome();
+// Owner only: the token, auth.json and every agent's sessions live here.
+mkdirSync(home, { recursive: true, mode: 0o700 });
+if (process.platform !== "win32") chmodSync(home, 0o700);
+const settingsFile = path.join(home, "settings.json");
+const settings = readSettings(settingsFile);
+// `||`, not `??`: an empty variable means unset (an empty host would bind every interface, port 0 a random one).
+const bindHost = (process.env.PIMON_HOST?.trim() || settings.host || "127.0.0.1").trim();
+const port = process.env.PIMON_PORT ? parsePort(process.env.PIMON_PORT, "PIMON_PORT") : (settings.port ?? DEFAULT_PORT);
+const allowRemote = settings.allowRemote === true || process.env.PIMON_ALLOW_REMOTE === "1";
+if (!isLoopbackHost(bindHost) && !allowRemote) {
+  throw new Error(
+    `Refusing to listen on ${bindHost}: the API token grants full control of every agent (shell and file access). ` +
+      `Set "allowRemote": true in ${settingsFile}, PIMON_ALLOW_REMOTE=1 or pass --allow-remote to expose it.`,
+  );
+}
+const thinkingLevel = process.env.PIMON_THINKING ? parseThinkingLevel(process.env.PIMON_THINKING, "PIMON_THINKING") : settings.thinkingLevel;
 
-// The port next: requests get 503 until recovery is done.
+// Acquire single-instance lock BEFORE touching logs, node-id, token, or ports.
+lock = acquireLock(path.join(home, "daemon.lock"));
+logger.attachFile(home);
+
+const nodeIdFile = path.join(home, "node-id");
+let nodeId = existsSync(nodeIdFile) ? readFileSync(nodeIdFile, "utf8").trim() : "";
+if (!nodeId) {
+  nodeId = randomUUID();
+  writeFileSync(nodeIdFile, nodeId, { mode: 0o600 });
+}
+const nodeName =
+  process.env.PIMON_NODE_NAME ??
+  (typeof settings.nodeName === "string" && settings.nodeName.trim() ? settings.nodeName.trim() : os.hostname());
+
+// The port next: requests get 503 until recovery is done (and again once shutdown starts).
 let ready = false;
+const daemonAbort = new AbortController();
+const openSse = (res: ServerResponse, status = 200) => openSseStream(res, daemonAbort.signal, status);
 const server = createServer((req, res) => {
   if (ready) void handle(req, res);
   else send(res, 503, { error: "starting" });
 });
+// Guard slow-header stalls without interfering with long-lived SSE streams.
+server.headersTimeout = 15_000;
 await new Promise<void>((resolve, reject) => {
   server.once("error", reject);
   server.listen(port, bindHost, () => {
@@ -140,9 +140,13 @@ if (!isLoopbackHost(bindHost)) {
 }
 
 const tokenFile = path.join(home, "token");
-if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(24).toString("hex"), { mode: 0o600 });
+if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(24).toString("hex"), { flag: "wx", mode: 0o600 });
 else if (process.platform !== "win32") chmodSync(tokenFile, 0o600);
 const token = readFileSync(tokenFile, "utf8").trim();
+if (!token) {
+  throw new Error(`${tokenFile} is empty; delete it to generate a fresh API token or write a non-empty secret`);
+}
+const isAdmin = createTokenChecker(token);
 
 // ---- models
 const modelRuntime = await ModelRuntime.create({
@@ -157,42 +161,11 @@ if (brainsPath) {
   log(`scripted models: ${Object.keys(module.brains).join(", ")}`);
 }
 
-// ---- host, event layer and plugins
-// `$PIMON_HOME/settings.json`:
-//   {
-//     "pi": { ...Pi settings for every agent, e.g. "compaction": { "enabled": true } },
-//     "profiles": [ { "match": { "model": "anthropic/*", "metadata": { "team": { "role": "lead" } } },
-//                     "pi": { ...overrides },
-//                     "gateReads": true } ],               // every matching profile applies, in order
-//     "idleCloseMs": 1800000,                               // 0: never close idle sessions
-//     "maxActiveChildren": 8,                               // fail-fast cap on delegated agents
-//     "maxRunningTurns": 4,                                 // turns at once; approval waits free their slot
-//     "onInterrupted": "fail" | "resume",
-//     "maxArchivedAgents": 500,                             // archived agents kept; 0: no cap
-//     "archivedRetentionMs": 2592000000,                    // archived agents dropped after (30 days); 0: never
-//     "permissionTimeoutMs": 0,                             // deny unanswered permission requests after; 0: never
-//     "webhookPort": 18721, "webhookHost": "127.0.0.1",     // a separate listener for /hook/* only; 0 or unset: off
-//     "plugins": [ "./my-plugin.ts", { "module": "my-plugin", "options": {}, "enabled": true } ]
-//   }
-// Plugin paths are relative to $PIMON_HOME; other names load as packages. `PIMON_PLUGINS`
-// (a JSON list of the same shape, paths relative to the working directory) replaces the list.
+// ---- host, event layer and plugins (see daemon/settings.ts for the full `settings.json` schema)
 type Profile = NonNullable<typeof settings.profiles>[number];
 const profiles: Profile[] = settings.profiles ?? [];
 
 // The webhook listener, like the admin one, is bound before anything is recovered (503 until ready).
-/** 1..65535 (a number or digits-only string); unset, null, false, "" and 0 mean off, like every `0 = off` setting. */
-function parseWebhookPort(value: unknown): number | null {
-  if (value === undefined || value === null || value === false) return null;
-  let n = value;
-  if (typeof value === "string") {
-    const text = value.trim();
-    if (text === "") return null;
-    if (!/^\d+$/.test(text)) throw new Error(`Invalid webhookPort ${JSON.stringify(value)}`);
-    n = Number(text);
-  }
-  if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 65535) throw new Error(`Invalid webhookPort ${JSON.stringify(value)}`);
-  return n === 0 ? null : n;
-}
 const webhookPort = parseWebhookPort(process.env.PIMON_WEBHOOK_PORT || settings.webhookPort);
 let webhookServer: ReturnType<typeof createServer> | undefined;
 if (webhookPort !== null) {
@@ -215,19 +188,6 @@ if (webhookPort !== null) {
   webhookServer = listener;
   const bound = listener.address() as AddressInfo;
   log(`webhooks listening on ${bound.address}:${bound.port}`);
-}
-
-function globMatch(pattern: string, value: string): boolean {
-  const regex = new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
-  return regex.test(value);
-}
-/** Every key of `want` is in `have` with an equal value; nested objects compare the same way. */
-function partialMatch(want: unknown, have: unknown): boolean {
-  if (want && typeof want === "object" && !Array.isArray(want)) {
-    if (!have || typeof have !== "object") return false;
-    return Object.entries(want).every(([key, value]) => partialMatch(value, (have as Record<string, unknown>)[key]));
-  }
-  return want === have;
 }
 
 function profilesOf(agent: { model: string | null; metadata: Record<string, unknown> }): Profile[] {
@@ -334,165 +294,20 @@ try {
     log(`prune failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 } catch (error) {
-  // Everything started so far stops cleanly before the start fails.
+  // Everything started so far stops cleanly in reverse dependency order before the start fails.
+  daemonAbort.abort();
   server.close();
   webhookServer?.close();
   peerManager.stop();
+  host.holdHooks();
+  await Promise.race([plugins.stop().catch(() => undefined), new Promise((r) => setTimeout(r, 5_000).unref?.())]);
   events.stop();
-  await plugins.stop();
+  await Promise.race([host.shutdown().catch(() => undefined), new Promise((r) => setTimeout(r, 5_000).unref?.())]);
   throw error;
 }
 ready = true;
 
 // ---- control API
-const MAX_BODY_BYTES = 1_000_000;
-/** The unauthenticated webhook listener reads at most this much of a body. */
-const MAX_WEBHOOK_BODY_BYTES = 64 * 1024;
-
-class TooLarge extends Error {}
-
-/** A request the caller got wrong (status 400/404), answered with its message. */
-class HttpError extends Error {
-  readonly status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
-
-/**
- * The request body's bytes, at most `maxBytes`. A larger one is read to its end and discarded (up to
- * 8x the limit, so the 413 reaches a client still sending), past that the connection is destroyed.
- */
-async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > maxBytes * 8) {
-      req.destroy();
-      throw new TooLarge("too large");
-    }
-    if (size <= maxBytes) chunks.push(chunk);
-  }
-  if (size > maxBytes) throw new TooLarge("too large");
-  return Buffer.concat(chunks);
-}
-
-/** The JSON body (`{}` when empty); malformed JSON is a 400. */
-async function body(req: IncomingMessage): Promise<unknown> {
-  // One decode: a multi-byte character split across chunks stays whole.
-  const raw = (await readBody(req)).toString("utf8");
-  if (!raw) return {};
-  try {
-    return JSON.parse(raw);
-  } catch {
-    throw new HttpError(400, "request body is not valid JSON");
-  }
-}
-
-/** The JSON body checked against `schema`; a mismatch is a 400 naming the bad fields. */
-async function bodyOf<T extends z.ZodType>(req: IncomingMessage, schema: T): Promise<z.output<T>> {
-  const parsed = schema.safeParse(await body(req));
-  if (!parsed.success) throw new HttpError(400, zodMessage(parsed.error));
-  return parsed.data;
-}
-
-function zodMessage(error: z.ZodError): string {
-  return error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ");
-}
-
-const JsonObject = z.record(z.string(), z.unknown());
-const Images = z.array(z.object({ mimeType: z.string().min(1), data: z.string() })).optional();
-const CreateAgentBody = z.object({
-  model: z.string().min(1),
-  cwd: z.string().min(1).optional(),
-  workspaceId: z.string().min(1).optional(),
-  parentId: z.string().optional(),
-  title: z.string().nullable().optional(),
-  background: z.boolean().optional(),
-  prompt: z.string().optional(),
-  metadata: JsonObject.optional(),
-  labels: z.record(z.string(), z.string()).optional(),
-  modeId: z.string().min(1).optional(),
-  thinkingLevel: z.string().min(1).optional(),
-  systemPrompt: z.object({ mode: z.enum(["replace", "append"]), text: z.string() }).optional(),
-  systemPromptBase: z.enum(SYSTEM_PROMPT_BASES).optional(),
-  compaction: z.boolean().optional(),
-  gateReads: z.boolean().optional(),
-  disabledTools: z.array(z.string()).optional(),
-  skillPaths: z.array(z.string()).optional(),
-  // Checked (and sanitized) by the host, which plugin callers reach without this schema.
-  mcpServers: z.custom<Record<string, McpServerSpec>>(() => true).optional(),
-  options: JsonObject.optional(),
-  // `tools` / `extensions` are functions and cannot arrive over HTTP: unknown keys are dropped.
-});
-// Only the fields checked here; the host validates the rest (`passthrough` keeps them).
-const UpdateAgentBody = z.object({ systemPromptBase: z.enum(SYSTEM_PROMPT_BASES).nullable().optional() }).passthrough();
-const SendBody = z.object({
-  text: z.string().min(1, "text must be a non-empty string"),
-  behavior: z.enum(["steer", "queue", "interrupt"]).optional(),
-  images: Images,
-});
-const PermissionBody = z.object({ behavior: z.enum(["allow", "deny"]), message: z.string().optional() }).passthrough();
-
-const tokenBytes = Buffer.from(`Bearer ${token}`);
-function isAdmin(req: IncomingMessage): boolean {
-  const given = Buffer.from(req.headers.authorization ?? "");
-  return given.length === tokenBytes.length && timingSafeEqual(given, tokenBytes);
-}
-
-/** A comment line this often keeps idle streams open through proxies and tunnels. */
-const SSE_KEEPALIVE_MS = 20_000;
-/** Bytes a stream may have queued for a slow client before it is cut. */
-const SSE_MAX_BUFFERED = 1_000_000;
-/** Events a reconnecting `/events/stream` client gets replayed at most. */
-const REPLAY_LIMIT = 1000;
-/** `GET /events/log?limit=` at most. */
-const EVENT_LOG_MAX = 10_000;
-
-type SseWrite = (data: unknown, event?: string, id?: string) => void;
-
-/** An SSE stream on `res`; writes after the client left are dropped. Returns the abort signal. */
-function openSse(res: ServerResponse, status = 200): { write: SseWrite; signal: AbortSignal } {
-  res.writeHead(status, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-  // Headers out now: a client waits for them before it sees the stream at all.
-  res.flushHeaders();
-  const closed = new AbortController();
-  const raw = (text: string) => {
-    if (closed.signal.aborted || res.destroyed || res.writableEnded) return;
-    // A client that does not read: drop it rather than buffer without bound (it reconnects with Last-Event-ID).
-    if (res.writableLength > SSE_MAX_BUFFERED) {
-      res.destroy();
-      closed.abort();
-      return;
-    }
-    try {
-      res.write(text);
-    } catch {
-      closed.abort();
-    }
-  };
-  const keepalive = setInterval(() => raw(": keepalive\n\n"), SSE_KEEPALIVE_MS);
-  keepalive.unref();
-  closed.signal.addEventListener("abort", () => clearInterval(keepalive), { once: true });
-  // `res` close, not `req`: the request closes as soon as its body has been read.
-  res.on("close", () => closed.abort());
-  if (res.destroyed || res.writableEnded) closed.abort();
-  // A newline in the event name or id would start a new SSE field; stripped before the emptiness check.
-  const field = (name: string, value?: string) => {
-    const clean = value?.replace(/[\r\n\0]/g, "");
-    return clean ? `${name}: ${clean}\n` : "";
-  };
-  const write: SseWrite = (data, event, id) => raw(`${field("id", id)}${field("event", event)}data: ${JSON.stringify(data)}\n\n`);
-  return { write, signal: closed.signal };
-}
-
-function send(res: ServerResponse, status: number, value: unknown): void {
-  res.writeHead(status, { "content-type": "application/json" });
-  res.end(JSON.stringify(value));
-}
-
 function stats() {
   const agents = [...host.agents.values()];
   const memory = process.memoryUsage();
@@ -524,30 +339,15 @@ function requirePeer(name: string): string {
   return name;
 }
 
-/** `?name=` as an integer within [min, max], or `fallback` when absent. */
-function intParam(params: URLSearchParams, name: string, fallback: number, min: number, max: number): number {
-  const text = params.get(name);
-  if (text === null) return fallback;
-  const n = /^\d+$/.test(text.trim()) ? Number(text) : NaN;
-  if (!Number.isInteger(n) || n < min || n > max) throw new HttpError(400, `${name} must be an integer ${min}..${max}`);
-  return n;
-}
-
-/** `?since=` as epoch ms (finite, not negative), or undefined when absent. */
-function epochParam(params: URLSearchParams, name: string): number | undefined {
-  const text = params.get(name);
-  if (text === null) return undefined;
-  const n = text.trim() === "" ? NaN : Number(text);
-  if (!Number.isFinite(n) || n < 0 || Number.isNaN(new Date(n).getTime())) throw new HttpError(400, `${name} must be epoch ms`);
-  return n;
-}
-
-const PLUGIN_CONTROLS = new Set(["enable", "disable", "reload"]);
-
 /** `webhookOnly`: the webhook listener, which serves the unauthenticated `/hook/*` routes and nothing else. */
 async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = false): Promise<void> {
   try {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      return send(res, 400, { error: "malformed request URL" });
+    }
     let parts: string[];
     try {
       parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
@@ -557,7 +357,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
     }
     const method = req.method ?? "GET";
     // The daemon's own `/plugins/<name>/{enable,disable,reload}` come before any custom route.
-    const pluginControl = method === "POST" && parts[0] === "plugins" && parts.length === 3 && PLUGIN_CONTROLS.has(parts[2]!);
+    const pluginControl = method === "POST" && parts[0] === "plugins" && parts.length === 3 && RESERVED_PLUGIN_ROUTE_SEGMENTS.has(parts[2]!);
     // With a webhook listener, `/hook/*` is served there and only there.
     const served = webhookServer ? webhookOnly === url.pathname.startsWith("/hook/") : true;
     const custom = served && !pluginControl ? routes.get(`${method} ${url.pathname}`) : undefined;
@@ -565,7 +365,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
     const admin = isAdmin(req);
     if (custom) {
       if (custom.auth === "admin" && !admin) return send(res, 401, { error: "unauthorized" });
-      const rawBody = await readBody(req, webhookOnly ? MAX_WEBHOOK_BODY_BYTES : MAX_BODY_BYTES);
+      const rawBody = await readBody(req, webhookOnly || custom.auth === "none" ? MAX_WEBHOOK_BODY_BYTES : MAX_BODY_BYTES);
       const result = await custom.handler({
         method,
         path: url.pathname,
@@ -619,8 +419,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
       return send(res, 200, pluginManager.list());
     }
     if (method === "POST" && url.pathname === "/plugins") {
-      const input = await bodyOf(req, z.object({ module: z.string().trim().min(1, "module is required"), options: JsonObject.optional(), enabled: z.boolean().optional() }));
-      return send(res, 200, await pluginManager.add(input));
+      return send(res, 200, await pluginManager.add(await bodyOf(req, AddPluginBody)));
     }
     if (parts[0] === "plugins" && parts[1] && !parts[2] && method === "DELETE") {
       return send(res, 200, { removed: await pluginManager.remove(parts[1]) });
@@ -804,9 +603,10 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
     }
     if (method === "POST" && url.pathname === "/events/publish") {
       // The person's own events (e.g. from scripts).
-      const input = (await body(req)) as { topic?: unknown; payload?: unknown };
+      const raw = await body(req);
+      const input = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { topic?: unknown; payload?: unknown }) : {};
       // A concrete topic: wildcards belong in patterns, not in an event's own topic.
-      if (typeof input.topic !== "string" || !input.topic || /[+#]/.test(input.topic)) {
+      if (typeof input.topic !== "string" || !input.topic || /[+#]/.test(input.topic) || !isTopicPattern(input.topic)) {
         return send(res, 400, { error: "topic must be a non-empty string without + or #" });
       }
       const event = events.bus.publish({ topic: input.topic, source: "api", trust: "owner", payload: (input.payload ?? null) as never });
@@ -818,18 +618,15 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
       const topic = url.searchParams.get("topic") ?? "#";
       if (!isTopicPattern(topic)) return send(res, 400, { error: "invalid topic pattern" });
       const header = req.headers["last-event-id"];
-      const after = (typeof header === "string" && header) || url.searchParams.get("after");
+      const after = (typeof header === "string" && header.trim()) || url.searchParams.get("after")?.trim() || null;
       const sinceMs = epochParam(url.searchParams, "since");
       const stream = openSse(res);
       if (stream.signal.aborted) return;
       const write = (event: BusEvent) => stream.write(event, "bus", event.id);
-      // Subscribed before the log is read; what arrives meanwhile waits and then follows the replay,
-      // without the events the replay already had.
       let held: BusEvent[] | null = [];
       const stop = events.bus.subscribe(topic, (event) => (held ? held.push(event) : write(event)));
       stream.signal.addEventListener("abort", stop, { once: true });
       let replay: BusEvent[] = [];
-      // `gap`: the client may have missed events (its id is gone from the log, or more than REPLAY_LIMIT came after it).
       let gap: "unknown-id" | "truncated" | undefined;
       if (after) {
         // The in-memory ring first: a live reconnect needs no disk scan.
@@ -837,7 +634,6 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
         const at = ring.findIndex((event) => event.id === after);
         if (at >= 0) {
           const tail = ring.slice(at + 1).filter((event) => topicMatches(topic, event.topic));
-          if (tail.length > REPLAY_LIMIT) gap = "truncated";
           replay = tail.slice(-REPLAY_LIMIT);
         } else {
           const found = events.eventLog.sinceId(after, { topic, limit: REPLAY_LIMIT });
@@ -854,8 +650,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
       }
       if (gap) stream.write({ reason: gap }, "gap");
       const replayed = new Set(replay.map((event) => event.id));
-      for (const event of replay) write(event);
-      for (const event of held) if (!replayed.has(event.id)) write(event);
+      for (const event of replay) {
+        if (stream.signal.aborted) break;
+        write(event);
+      }
+      for (const event of held) {
+        if (stream.signal.aborted) break;
+        if (!replayed.has(event.id)) write(event);
+      }
       held = null;
       return;
     }
@@ -868,13 +670,16 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
     }
     send(res, 404, { error: "not found" });
   } catch (error) {
-    // Headers already out (an SSE stream): the status cannot change any more.
-    if (res.headersSent) res.end();
-    else if (error instanceof TooLarge) send(res, 413, { error: "too large" });
+    // Headers already out (an SSE stream) or socket destroyed: cannot send a JSON status reply.
+    if (res.headersSent || res.destroyed) {
+      if (!res.destroyed && !res.writableEnded) res.end();
+    } else if (error instanceof TooLarge) send(res, 413, { error: "too large" });
     else if (webhookOnly) {
       // Unauthenticated listener: nothing about the failure goes back to the caller.
-      log(`webhook request failed: ${error instanceof Error ? error.message : String(error)}`);
+      log(`webhook request failed: ${errorMessage(error)}`);
       send(res, 500, { error: "internal error" });
+    } else if (error instanceof PimonError) {
+      send(res, error.status, { error: error.message });
     } else if (error instanceof HttpError || error instanceof PimonClientError) {
       send(res, error.status, { error: error.message });
     } else if (error instanceof z.ZodError) {
@@ -884,7 +689,10 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
       send(res, 409, { error: error.message });
     } else if (error instanceof AgentInputError || error instanceof ScheduleInputError) {
       send(res, 400, { error: error.message });
-    } else send(res, 500, { error: error instanceof Error ? error.message : String(error) });
+    } else {
+      log(`api 500 ${req.method ?? "GET"} ${req.url ?? "/"}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+      send(res, 500, { error: errorMessage(error) });
+    }
   }
 }
 
@@ -895,14 +703,18 @@ let stopping = false;
 async function shutdown(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
+  ready = false;
   log(`${signal}: stopping`);
   setTimeout(() => {
     log(`shutdown did not finish within ${SHUTDOWN_FORCE_MS}ms; exiting`);
     process.exit(1);
   }, SHUTDOWN_FORCE_MS).unref();
   try {
+    daemonAbort.abort();
     server.close();
+    server.closeIdleConnections?.();
     webhookServer?.close();
+    webhookServer?.closeIdleConnections?.();
     peerManager.stop();
     // Before any plugin stops: a durable hook fired from here on (a turn the shutdown aborts) stays
     // journaled for the next start instead of counting as delivered to plugins already gone.
@@ -915,9 +727,7 @@ async function shutdown(signal: string): Promise<void> {
     process.exitCode = 1;
     log(`shutdown failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
   } finally {
-    logFile.end(() => process.exit());
-    // Never hang on the log either.
-    setTimeout(() => process.exit(), 2000).unref();
+    logger.flushAndExit();
   }
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));

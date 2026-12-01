@@ -51,12 +51,18 @@ export function readLocalConnection(options?: { home?: string; host?: string; po
   let settings: { host?: unknown; port?: unknown } = {};
   if (existsSync(settingsPath)) {
     try {
-      settings = JSON.parse(readFileSync(settingsPath, "utf8")) as { host?: unknown; port?: unknown };
+      const rawText = readFileSync(settingsPath, "utf8");
+      const parsed: unknown = JSON.parse(rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        settings = parsed as { host?: unknown; port?: unknown };
+      }
     } catch (error) {
       throw new Error(`Cannot read ${settingsPath}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const rawHost = options?.host || process.env.PIMON_HOST || (typeof settings.host === "string" && settings.host) || "127.0.0.1";
+  const rawHost = (options?.host || process.env.PIMON_HOST || (typeof settings.host === "string" && settings.host) || "127.0.0.1")
+    .trim()
+    .replace(/^\[|\]$/g, "");
   // When the daemon listens on 0.0.0.0 or ::, a local client connects via loopback.
   const host = rawHost === "0.0.0.0" || rawHost === "::" ? "127.0.0.1" : rawHost;
   const port =
@@ -72,6 +78,9 @@ export function readLocalConnection(options?: { home?: string; host?: string; po
     throw new Error(`No token found at ${tokenPath}. Start the daemon first (pimon start).`);
   }
   const token = readFileSync(tokenPath, "utf8").trim();
+  if (!token) {
+    throw new Error(`Token file ${tokenPath} is empty. Restart the daemon after deleting it.`);
+  }
   const baseUrl = `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
   return { home, host, port, baseUrl, token };
 }

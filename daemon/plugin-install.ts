@@ -4,12 +4,12 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
+import { WINDOWS_RESERVED } from "../shared/constants.ts";
 import { NAME, resolvePluginDir } from "./plugin-resolve.ts";
 
 export type PluginSource = { kind: "git"; url: string } | { kind: "local"; dir: string };
 
 const GITHUB_PART = /^[A-Za-z0-9._-]+$/;
-const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i;
 
 /** Throws unless `name` is a safe plugins-src directory name. */
 export function validatePluginDirName(name: string): string {
@@ -202,8 +202,11 @@ export function installPluginFromGit(opts: GitInstallOptions): string {
 export function updatePluginFromGit(opts: { home: string; name: string; install?: boolean }): string {
   const dir = pluginSrcDir(opts.home, opts.name);
   if (!existsSync(path.join(dir, ".git"))) throw new Error(`"${opts.name}" is not a git-installed plugin (no ${path.join(dir, ".git")})`);
-  const detached = spawnSync("git", ["symbolic-ref", "-q", "HEAD"], { cwd: dir, windowsHide: true }).status !== 0;
-  if (detached) throw new Error(`"${opts.name}" is pinned to a detached --ref (tag or commit); reinstall with --force --ref <ref> to move it`);
+  const headCheck = spawnSync("git", ["symbolic-ref", "-q", "HEAD"], { cwd: dir, windowsHide: true });
+  if (headCheck.error) throw new Error(`Failed to run git: ${headCheck.error.message}`);
+  if (headCheck.status !== 0) {
+    throw new Error(`"${opts.name}" is pinned to a detached --ref (tag or commit); reinstall with --force --ref <ref> to move it`);
+  }
   run("git", ["pull", "--ff-only"], dir, "git pull --ff-only");
   resolvePluginDir(dir);
   if (opts.install !== false) installPluginDeps(dir);

@@ -12,5 +12,5 @@
     "types": ["node"],
     "lib": ["ES2024", "ESNext.Array"]
   },
-  "include": ["sdk/**/*.ts", "host/**/*.ts", "daemon/**/*.ts", "events/**/*.ts", "cli/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "examples/**/*.ts"]
+  "include": ["shared/**/*.ts", "sdk/**/*.ts", "host/**/*.ts", "daemon/**/*.ts", "events/**/*.ts", "cli/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "examples/**/*.ts"]
 }

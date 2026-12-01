@@ -81,7 +81,9 @@ export async function registerScripted(
   brains: Record<string, Brain>,
   seen?: Array<{ model: string; view: View }>,
 ) {
-  const faux = registerFauxProvider({ provider: "faux", models: Object.keys(brains).map((id) => ({ id, reasoning: true })) });
+  const ids = Object.keys(brains);
+  const faux = registerFauxProvider({ provider: "faux", models: ids.map((id) => ({ id, reasoning: true })) });
+  if (ids.length === 0) return faux;
   const dispatch = (context: unknown, _options: unknown, _state: unknown, model: { id: string }) => {
     const brain = brains[model.id];
     if (!brain) throw new Error(`No brain for ${model.id}`);

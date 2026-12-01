@@ -45,10 +45,13 @@ export async function createEventLayer(options: EventLayerOptions) {
   const log = options.log ?? (() => {});
   mkdirSync(dataDir, { recursive: true });
   const stateFile = path.join(dataDir, "state.json");
-  const bus = new EventBus({
-    load: () => (readJsonFile(stateFile) as Record<string, never> | undefined) ?? {},
-    save: (state) => writeJsonFile(stateFile, state),
-  });
+  const bus = new EventBus(
+    {
+      load: () => (readJsonFile(stateFile) as Record<string, never> | undefined) ?? {},
+      save: (state) => writeJsonFile(stateFile, state),
+    },
+    options.now,
+  );
   const eventLog = new EventLog(path.join(dataDir, "log"), bus, options.retentionDays ?? 30, options.now);
 
   // Lifecycle hooks become `agent/...` events.
@@ -86,8 +89,16 @@ export async function createEventLayer(options: EventLayerOptions) {
     if (event.source !== "host" || (event.topic !== "agent/archived" && event.topic !== "agent/deleted")) return;
     const agentId = (event.payload as { agentId?: unknown } | null)?.agentId;
     if (typeof agentId !== "string") return;
-    if (files.removeAgentRulesOf(agentId) > 0) reloadRules();
-    scheduler.removeOwnedBy(agentId);
+    try {
+      if (files.removeAgentRulesOf(agentId) > 0) reloadRules();
+    } catch (error) {
+      log(`events: failed to remove rules for ${agentId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      scheduler.removeOwnedBy(agentId);
+    } catch (error) {
+      log(`events: failed to remove schedules for ${agentId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   });
 
   const sources = new SourceHost(bus, options.http ?? NO_HTTP, dataDir, log);

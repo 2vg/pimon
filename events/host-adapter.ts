@@ -27,9 +27,13 @@ function agentPayload(agent: HookAgent): Record<string, JsonValue> {
   };
 }
 
+const SEEN_DELIVERIES_LIMIT = 500;
+
 export class HostAdapter implements RuleEffects {
   private readonly wakes = new Map<string, Wake>();
   private readonly openTurns = new Set<string>();
+  /** Bounded set of durable hook deliveryIds already bridged to the bus (prevents duplicate rule fires on redelivery). */
+  private readonly seenDeliveries = new Set<string>();
 
   private readonly bus: EventBus;
   private readonly agents: Pick<AgentApi, "get" | "send"> & Partial<Pick<AgentApi, "unarchive">>;
@@ -37,6 +41,17 @@ export class HostAdapter implements RuleEffects {
   constructor(bus: EventBus, agents: Pick<AgentApi, "get" | "send"> & Partial<Pick<AgentApi, "unarchive">>) {
     this.bus = bus;
     this.agents = agents;
+  }
+
+  private alreadyDelivered(deliveryId: unknown): boolean {
+    if (typeof deliveryId !== "string" || !deliveryId) return false;
+    if (this.seenDeliveries.has(deliveryId)) return true;
+    this.seenDeliveries.add(deliveryId);
+    if (this.seenDeliveries.size > SEEN_DELIVERIES_LIMIT) {
+      const oldest = this.seenDeliveries.values().next().value;
+      if (oldest !== undefined) this.seenDeliveries.delete(oldest);
+    }
+    return false;
   }
 
   register(hooks: HookApi): Array<() => void> {
@@ -64,7 +79,8 @@ export class HostAdapter implements RuleEffects {
       hooks.on("agent.create.after", async ({ agent }) => {
         publishAgent("agent/created", agent);
       }),
-      hooks.on("agent.archive.after", async ({ agent, archivedAt }) => {
+      hooks.on("agent.archive.after", async ({ agent, archivedAt, deliveryId }) => {
+        if (this.alreadyDelivered(deliveryId)) return;
         publishAgent("agent/archived", agent, { archivedAt });
         this.forget(agent.id);
       }),
@@ -76,7 +92,8 @@ export class HostAdapter implements RuleEffects {
         this.openTurns.add(agent.id);
         publishAgent("agent/turn/started", agent, { turnId });
       }),
-      hooks.on("agent.turn.after", async ({ agent, turnId, outcome }) => {
+      hooks.on("agent.turn.after", async ({ agent, turnId, outcome, deliveryId }) => {
+        if (this.alreadyDelivered(deliveryId)) return;
         this.openTurns.delete(agent.id);
         // Taken before publishing: a rule this turn end wakes the agent with sets a new stamp at once.
         const wake = this.wakes.get(agent.id);
@@ -120,20 +137,26 @@ export class HostAdapter implements RuleEffects {
       if (!this.agents.unarchive) throw new Error(`Agent ${request.agentId} is archived and cannot be unarchived here`);
       await this.agents.unarchive(request.agentId);
     }
-    // Set before sending: the woken turn can start before `send` resolves.
+    // Preserve prior wake ancestry when another rule steers an already-woken turn so loop guards cannot be erased.
+    const prior = this.openTurns.has(request.agentId) ? this.wakes.get(request.agentId) : undefined;
+    const nextChain = [...(request.cause.chain ?? []), request.ruleId];
+    const mergedChain = prior ? [...new Set([...prior.chain, ...nextChain])] : nextChain;
     const wake: Wake = {
       ruleId: request.ruleId,
-      hop: request.cause.hop + 1,
+      hop: prior ? Math.max(prior.hop, request.cause.hop + 1) : request.cause.hop + 1,
       eventId: request.cause.id,
-      chain: [...(request.cause.chain ?? []), request.ruleId],
+      chain: mergedChain,
       turnEndsLeft: this.openTurns.has(request.agentId) ? 2 : 1,
     };
     this.wakes.set(request.agentId, wake);
     try {
       await this.agents.send(request.agentId, request.text, { behavior: request.behavior });
     } catch (error) {
-      // A failed send must not stamp the agent's next, unrelated turn.
-      if (this.wakes.get(request.agentId) === wake) this.wakes.delete(request.agentId);
+      // A failed send must not stamp the agent's next, unrelated turn (restore prior wake if one existed).
+      if (this.wakes.get(request.agentId) === wake) {
+        if (prior) this.wakes.set(request.agentId, prior);
+        else this.wakes.delete(request.agentId);
+      }
       throw error;
     }
   }
