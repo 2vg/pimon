@@ -27,10 +27,10 @@ import type { RouteRegistrar, RouteRequest, RouteResponse } from "../events/sour
 import { isTopicPattern, topicMatches } from "../events/topic.ts";
 import { ScheduleInputError } from "../events/scheduler.ts";
 import { z } from "zod";
-import { AgentInputError, createAgentApi, deepMerge, PiAgentHost } from "../host/pi-agent-host.ts";
+import { AgentConflictError, AgentInputError, createAgentApi, deepMerge, PiAgentHost } from "../host/pi-agent-host.ts";
 import { type Brain, registerScripted } from "../host/scripted-models.ts";
 import { DEFAULT_PORT, defaultPimonHome, isLoopbackHost, parsePort, PimonClientError } from "../sdk/client-node.ts";
-import { PLUGIN_API_VERSION, PLUGIN_SDK_VERSION, SYSTEM_PROMPT_BASES } from "../sdk/plugin.ts";
+import { type McpServerSpec, PLUGIN_API_VERSION, PLUGIN_SDK_VERSION, SYSTEM_PROMPT_BASES } from "../sdk/plugin.ts";
 import { acquireLock } from "./lock.ts";
 import { PeerManager } from "./peers.ts";
 import { createPluginRuntime, PluginManager, toModelInfo } from "./plugin-loader.ts";
@@ -422,6 +422,8 @@ const CreateAgentBody = z.object({
   gateReads: z.boolean().optional(),
   disabledTools: z.array(z.string()).optional(),
   skillPaths: z.array(z.string()).optional(),
+  // Checked (and sanitized) by the host, which plugin callers reach without this schema.
+  mcpServers: z.custom<Record<string, McpServerSpec>>(() => true).optional(),
   options: JsonObject.optional(),
   // `tools` / `extensions` are functions and cannot arrive over HTTP: unknown keys are dropped.
 });
@@ -878,6 +880,8 @@ async function handle(req: IncomingMessage, res: ServerResponse, webhookOnly = f
     } else if (error instanceof z.ZodError) {
       // Input checked further down (schedules, peers, plugin entries).
       send(res, 400, { error: zodMessage(error) });
+    } else if (error instanceof AgentConflictError) {
+      send(res, 409, { error: error.message });
     } else if (error instanceof AgentInputError || error instanceof ScheduleInputError) {
       send(res, 400, { error: error.message });
     } else send(res, 500, { error: error instanceof Error ? error.message : String(error) });

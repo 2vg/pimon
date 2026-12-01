@@ -285,6 +285,32 @@ export interface AgentInfo {
   updatedAt: string;
 }
 
+/** An MCP server reached over Streamable HTTP. Legacy SSE is not supported. */
+export interface McpHttpServerSpec {
+  type?: "http";
+  /** `http:` or `https:`. */
+  url: string;
+  /** Sent with every request, e.g. `Authorization`. */
+  headers?: Record<string, string>;
+}
+
+/** An MCP server the host starts as a local program speaking MCP over stdin/stdout. */
+export interface McpStdioServerSpec {
+  type: "stdio";
+  command: string;
+  args?: string[];
+  /** Added to the program's environment, which otherwise is the daemon's own (`process.env`). */
+  env?: Record<string, string>;
+}
+
+/**
+ * An MCP server declared for one agent. Its tools reach the model as `mcp__<server>__<tool>` and,
+ * like built-in tools, go through `agent.permission.decide`. Strings holding `$` or starting with `!`
+ * are refused (Pi would expand them as env vars or run them as commands); a leading `~` in a stdio
+ * `command`/`args` names the daemon user's home directory.
+ */
+export type McpServerSpec = McpHttpServerSpec | McpStdioServerSpec;
+
 /** `CreateAgentInput` over HTTP (the client SDK, peers): functions cannot cross the wire. */
 export type RemoteCreateAgentInput = Omit<CreateAgentInput, "tools" | "extensions">;
 
@@ -332,6 +358,12 @@ export interface CreateAgentInput {
    * add durable extensions in `agent.open.before` instead.
    */
   extensions?: ExtensionFactory[];
+  /**
+   * MCP servers by name (`[A-Za-z0-9_-]{1,64}`), held in this daemon process's memory only: never
+   * saved, never in `AgentInfo` or events. Gone after a daemon restart, archive or delete; declare
+   * them again with `AgentApi.update`.
+   */
+  mcpServers?: Record<string, McpServerSpec>;
   /** Opaque data, stored as `AgentInfo.options`. */
   options?: Json;
 }
@@ -352,6 +384,13 @@ export interface UpdateAgentInput {
   systemPromptBase?: SystemPromptBase | null;
   /** Merges into the agent's labels; a `null` value deletes the key. */
   labels?: Record<string, string | null>;
+  /**
+   * Replaces every declared MCP server (`CreateAgentInput.mcpServers`); `null` or `{}` removes them.
+   * The same servers again change nothing (also mid-turn). Different ones reopen the session: while a
+   * turn runs or waits for approval that is a conflict (HTTP 409), and nothing else in the update
+   * applies either. Servers connect when the session opens and close when it closes.
+   */
+  mcpServers?: Record<string, McpServerSpec> | null;
 }
 
 /** An image sent with a message or returned by a tool. */

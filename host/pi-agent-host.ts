@@ -8,6 +8,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { Model } from "@earendil-works/pi-ai/compat";
 import {
   type AgentSession,
@@ -47,6 +49,7 @@ import {
   type TurnOutcome,
   type UpdateAgentInput,
 } from "../sdk/plugin.ts";
+import { checkMcpServers, mcpExtension, type McpServers } from "./mcp-servers.ts";
 import { AGENT_ENV, HOME_ENV, prepareRegistry, RUN_ENV, sweepLeftovers, tagCommand } from "./process-sweep.ts";
 import {
   guardedFileTools,
@@ -121,6 +124,23 @@ interface Live {
   unsubscribe: () => void;
   /** Answers for this agent's pending requests, by request id. */
   waiting: Map<string, (response: Json) => void>;
+  /** Extensions bound (declared MCP servers): they get `session_shutdown` before the dispose. */
+  bound?: boolean;
+}
+
+/** Ends a bound session's extension lifecycle (closes its MCP connections), then disposes it. */
+async function disposeSession(session: AgentSession, bound: boolean): Promise<void> {
+  if (bound) {
+    // Bounded: a stuck server must not hang reload, archive, delete or shutdown.
+    const shutdown = Promise.resolve(session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" })).catch(() => undefined);
+    const timer = new AbortController();
+    try {
+      await Promise.race([shutdown, delay(5_000, undefined, { ref: false, signal: timer.signal }).catch(() => undefined)]);
+    } finally {
+      timer.abort();
+    }
+  }
+  session.dispose();
 }
 
 interface Waiter {
@@ -266,6 +286,21 @@ export class AgentInputError extends Error {
   }
 }
 
+/** A change the agent's current state does not allow (e.g. while a turn runs): the HTTP API answers 409. */
+export class AgentConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentConflictError";
+  }
+}
+
+/** Sanitized `mcpServers`, or an `AgentInputError`. */
+function mcpServersOf(value: unknown): McpServers {
+  const checked = checkMcpServers(value);
+  if (typeof checked === "string") throw new AgentInputError(checked);
+  return checked;
+}
+
 /** An absolute path to an existing directory, or an `AgentInputError`. */
 function checkCwd(cwd: string): void {
   if (typeof cwd !== "string" || !path.isAbsolute(cwd)) throw new AgentInputError(`cwd must be an absolute path: ${JSON.stringify(cwd)}`);
@@ -306,6 +341,8 @@ export class PiAgentHost {
   private readonly extraTools = new Map<string, AgentToolDefinition[]>();
   /** Pi extensions passed to `createAgent`, for this process's lifetime. */
   private readonly extraExtensions = new Map<string, ExtensionFactory[]>();
+  /** Declared MCP servers (`CreateAgentInput.mcpServers`): memory only, they may hold tokens. */
+  private readonly mcpServers = new Map<string, McpServers>();
   private readonly workspaces = new Map<string, string>();
   /** Hook deliveries in progress. */
   private readonly inflight = new Set<Promise<unknown>>();
@@ -737,6 +774,44 @@ export class PiAgentHost {
     if (cwdChanged && (live?.session.isStreaming || record.status === "running")) {
       throw new Error("Cannot change cwd while a turn is running");
     }
+    const nextMcp = patch.mcpServers === undefined ? undefined : patch.mcpServers === null ? {} : mcpServersOf(patch.mcpServers);
+    if (nextMcp === undefined || isDeepStrictEqual(nextMcp, this.mcpServers.get(id) ?? {})) {
+      // No new servers (the same again are a no-op, also mid-turn): applies at once.
+      const needsReload = this.applyPatch(record, patch, cwdChanged);
+      // An open still in flight would come up with the old settings: reload it too.
+      if (needsReload && (live || this.opening.has(id))) {
+        await this.reload(id);
+      } else if (live) {
+        if (resolvedModel) await live.session.setModel(resolvedModel as never);
+        if (patch.thinkingLevel !== undefined && patch.thinkingLevel !== null && THINKING_LEVELS.has(patch.thinkingLevel)) {
+          live.session.setThinkingLevel(patch.thinkingLevel as ThinkingLevel);
+        }
+        if (patch.compaction !== undefined) live.session.setAutoCompactionEnabled(patch.compaction);
+      }
+    } else {
+      // New servers need a reopen, which would cut a turn: refused at once while one runs (no waiting
+      // for it), and checked again in line with the sends, so one queued ahead that started a turn wins.
+      // The whole PATCH applies inside the line or not at all, and the servers change only once the old
+      // session (or an open still in flight) is closed: no rollback, no session on stale servers.
+      const conflict = () => new AgentConflictError("Cannot change mcpServers while a turn is running or waiting for approval");
+      if (this.busy(id)) throw conflict();
+      const reopen = await this.inOrder(id, async () => {
+        if (this.require(id).archivedAt) throw new Error(`Agent ${id} is archived`);
+        if (this.busy(id)) throw conflict();
+        const wasOpen = Boolean(this.live.get(id) || this.opening.has(id));
+        if (wasOpen) await this.close(id, false);
+        this.applyPatch(record, patch, cwdChanged, nextMcp);
+        return wasOpen;
+      });
+      // Outside the line, like `reload`: a slow `agent.open.before` hook must not hold up a delete.
+      if (reopen) await this.open(record, "refresh");
+    }
+    this.emit({ type: "updated", agentId: id });
+    return this.info(id)!;
+  }
+
+  /** Writes a validated PATCH into the record (and the agent's servers); true when an open session must reload. */
+  private applyPatch(record: AgentRecord, patch: UpdateAgentInput, cwdChanged: boolean, mcp?: McpServers): boolean {
     let needsReload = false;
     if (patch.model !== undefined) record.model = patch.model;
     if (patch.thinkingLevel !== undefined) record.thinkingOptionId = patch.thinkingLevel;
@@ -773,21 +848,15 @@ export class PiAgentHost {
       else record.systemPromptBase = patch.systemPromptBase;
       needsReload = true;
     }
-    record.updatedAt = now();
-    this.markDirty(id);
-    this.flush();
-    // An open still in flight would come up with the old settings: reload it too.
-    if (needsReload && (live || this.opening.has(id))) {
-      await this.reload(id);
-    } else if (live) {
-      if (resolvedModel) await live.session.setModel(resolvedModel as never);
-      if (patch.thinkingLevel !== undefined && patch.thinkingLevel !== null && THINKING_LEVELS.has(patch.thinkingLevel)) {
-        live.session.setThinkingLevel(patch.thinkingLevel as ThinkingLevel);
-      }
-      if (patch.compaction !== undefined) live.session.setAutoCompactionEnabled(patch.compaction);
+    if (mcp) {
+      if (Object.keys(mcp).length) this.mcpServers.set(record.id, mcp);
+      else this.mcpServers.delete(record.id);
+      needsReload = true;
     }
-    this.emit({ type: "updated", agentId: id });
-    return this.info(id)!;
+    record.updatedAt = now();
+    this.markDirty(record.id);
+    this.flush();
+    return needsReload;
   }
 
   /** Manually compacts the session context. */
@@ -897,6 +966,7 @@ export class PiAgentHost {
     if (input.systemPromptBase !== undefined && !isPromptBase(input.systemPromptBase)) {
       throw new AgentInputError(`systemPromptBase must be one of ${SYSTEM_PROMPT_BASES.join(", ")}`);
     }
+    const mcpServers = input.mcpServers === undefined ? undefined : mcpServersOf(input.mcpServers);
     const cap = this.options.maxActiveChildren;
     if (parent && cap !== undefined) {
       const active = [...this.agents.values()].filter((a) => !a.archivedAt && a.parentId).length;
@@ -941,6 +1011,7 @@ export class PiAgentHost {
     this.markDirty(id);
     if (input.tools?.length) this.extraTools.set(id, [...input.tools]);
     if (input.extensions?.length) this.extraExtensions.set(id, [...input.extensions]);
+    if (mcpServers && Object.keys(mcpServers).length) this.mcpServers.set(id, mcpServers);
     // Written at once: an id or a record lost to a crash would be handed out again.
     this.flush();
     try {
@@ -950,6 +1021,7 @@ export class PiAgentHost {
       this.agents.delete(id);
       this.extraTools.delete(id);
       this.extraExtensions.delete(id);
+      this.mcpServers.delete(id);
       this.dirtyAgents.delete(id);
       rmSync(path.join(this.stateDir, "agents", `${id}.json`), { force: true });
       this.flush();
@@ -1053,7 +1125,8 @@ export class PiAgentHost {
     }
     const waiting = new Map<string, (response: Json) => void>();
     const skillPaths = [...new Set((opened.skillPaths ?? []).filter(Boolean))];
-    const extensions = opened.extensions ?? [];
+    const declaredMcp = this.mcpServers.get(record.id);
+    const extensions = [...(opened.extensions ?? []), ...(declaredMcp ? [mcpExtension(declaredMcp, this.options.dataDir, (line) => this.note(`agent ${record.id} ${line}`))] : [])];
     const own = record.systemPrompt;
     const appended = [...(own?.mode === "append" ? [own.text] : []), ...(opened.appendSystemPrompt ?? [])].filter(
       (part) => part.length > 0,
@@ -1115,15 +1188,26 @@ export class PiAgentHost {
       sessionManager,
       settingsManager,
     });
+    // Pi runs `session_start`/`session_shutdown` only for bound sessions, and its MCP extension connects
+    // on `session_start`: bind the sessions with declared servers (others keep their unbound lifecycle).
+    const bound = declaredMcp !== undefined;
+    if (bound) {
+      try {
+        await session.bindExtensions({});
+      } catch (error) {
+        await disposeSession(session, bound);
+        throw error;
+      }
+    }
     // Deleted or archived while the hooks and Pi set up: no zombie session, no events after `deleted`.
     if (this.agents.get(record.id) !== record || record.archivedAt) {
-      session.dispose();
+      await disposeSession(session, bound);
       throw new Error(`Agent ${record.id} was ${record.archivedAt ? "archived" : "deleted"} while its session opened`);
     }
     record.sessionFile = session.sessionFile ?? record.sessionFile;
     this.markDirty(record.id);
     const unsubscribe = session.subscribe((event) => this.onEvent(record, event));
-    const live: Live = { session, unsubscribe, waiting };
+    const live: Live = { session, unsubscribe, waiting, ...(bound ? { bound } : {}) };
     this.live.set(record.id, live);
     this.sessionCwds.set(session.sessionId, record.cwd);
     // `replace` owns the whole prompt, so native providers must drop their harness prompt too.
@@ -1749,6 +1833,7 @@ export class PiAgentHost {
     this.timelines.delete(id);
     this.extraTools.delete(id);
     this.extraExtensions.delete(id);
+    this.mcpServers.delete(id);
     record.outbox = [];
     record.updatedAt = now();
     this.markDirty(id);
@@ -1793,6 +1878,7 @@ export class PiAgentHost {
     this.timelines.delete(id);
     this.extraTools.delete(id);
     this.extraExtensions.delete(id);
+    this.mcpServers.delete(id);
     this.lastActive.delete(id);
     this.slotQueue.delete(id);
     this.reservedTurns.delete(id);
@@ -1845,11 +1931,18 @@ export class PiAgentHost {
     this.markDirty(id);
     if (live.session.isStreaming) await live.session.abort().catch(() => undefined);
     live.unsubscribe();
-    live.session.dispose();
+    await disposeSession(live.session, Boolean(live.bound));
     if (!archived) {
       this.emit({ type: "closed", agentId: id });
       this.fire("agent.close.after", { agent: this.hookAgent(record) });
     }
+  }
+
+  /** A turn runs, waits for approval or for a slot: closing the session now would cut it. */
+  private busy(id: string): boolean {
+    const record = this.require(id);
+    return Boolean(this.live.get(id)?.session.isStreaming) || record.status === "running" || record.pendingPermissions.length > 0 ||
+      this.slotQueue.has(id) || this.holding.has(id) || this.activeRuns.has(id);
   }
 
   /** Closes sessions idle longer than `idleCloseMs`; the record stays and reopens on the next send. */
@@ -1859,8 +1952,7 @@ export class PiAgentHost {
     const closed: string[] = [];
     for (const [id, live] of [...this.live]) {
       const record = this.agents.get(id);
-      if (!record || live.session.isStreaming || record.status === "running" || record.pendingPermissions.length > 0) continue;
-      if (this.slotQueue.has(id) || this.holding.has(id) || this.activeRuns.has(id)) continue;
+      if (!record || this.busy(id)) continue;
       if (Date.now() - (this.lastActive.get(id) ?? 0) < limit) continue;
       await this.close(id, false);
       this.setStatus(record, "closed");
@@ -1919,6 +2011,7 @@ export class PiAgentHost {
       this.timelines.delete(record.id);
       this.extraTools.delete(record.id);
       this.extraExtensions.delete(record.id);
+      this.mcpServers.delete(record.id);
       this.lastActive.delete(record.id);
       this.dirtyAgents.delete(record.id);
       pruned.push(record.id);
@@ -1936,11 +2029,14 @@ export class PiAgentHost {
   async shutdown(): Promise<void> {
     clearInterval(this.idleSweep);
     clearInterval(this.pruneTimer);
-    for (const id of [...this.live.keys()]) {
-      const record = this.agents.get(id);
-      await this.close(id, false);
-      if (record && record.status !== "closed") this.setStatus(record, "idle");
-    }
+    // At once: stuck MCP servers then share one dispose timeout instead of adding theirs up.
+    await Promise.allSettled(
+      [...this.live.keys()].map(async (id) => {
+        const record = this.agents.get(id);
+        await this.close(id, false);
+        if (record && record.status !== "closed") this.setStatus(record, "idle");
+      }),
+    );
     this.flush();
   }
 

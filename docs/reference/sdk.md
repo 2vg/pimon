@@ -282,6 +282,35 @@ A copy of an agent's record; changing it changes nothing.
 | `createdAt` | `string` | ISO time. |
 | `updatedAt` | `string` | ISO time of the last change. |
 
+#### `McpHttpServerSpec`
+
+An MCP server reached over Streamable HTTP. Legacy SSE is not supported.
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `type?` | `"http"` |  |
+| `url` | `string` | `http:` or `https:`. |
+| `headers?` | `Record<string, string>` | Sent with every request, e.g. `Authorization`. |
+
+#### `McpStdioServerSpec`
+
+An MCP server the host starts as a local program speaking MCP over stdin/stdout.
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `type` | `"stdio"` |  |
+| `command` | `string` |  |
+| `args?` | `string[]` |  |
+| `env?` | `Record<string, string>` | Added to the program's environment, which otherwise is the daemon's own (`process.env`). |
+
+#### `McpServerSpec`
+
+An MCP server declared for one agent. Its tools reach the model as `mcp__<server>__<tool>` and, like built-in tools, go through `agent.permission.decide`. Strings holding `$` or starting with `!` are refused (Pi would expand them as env vars or run them as commands); a leading `~` in a stdio `command`/`args` names the daemon user's home directory.
+
+```ts
+type McpServerSpec = McpHttpServerSpec | McpStdioServerSpec;
+```
+
 #### `RemoteCreateAgentInput`
 
 `CreateAgentInput` over HTTP (the client SDK, peers): functions cannot cross the wire.
@@ -315,6 +344,7 @@ What `AgentApi.create` takes.
 | `skillPaths?` | `string[]` | Skill directories loaded for this agent's Pi session. Kept across restarts. |
 | `tools?` | `AgentToolDefinition[]` | Extra tools for this agent while this daemon process runs; after a restart, add durable tools in `agent.open.before` instead (functions cannot be saved). |
 | `extensions?` | `ExtensionFactory[]` | Extra Pi extension factories for this agent while this daemon process runs; after a restart, add durable extensions in `agent.open.before` instead. |
+| `mcpServers?` | `Record<string, McpServerSpec>` | MCP servers by name (`[A-Za-z0-9_-]{1,64}`), held in this daemon process's memory only: never saved, never in `AgentInfo` or events. Gone after a daemon restart, archive or delete; declare them again with `AgentApi.update`. |
 | `options?` | `Json` | Opaque data, stored as `AgentInfo.options`. |
 
 #### `UpdateAgentInput`
@@ -335,6 +365,7 @@ What `AgentApi.update` takes; absent keys stay as they are, `null` clears.
 | `systemPrompt?` | `{ mode: "replace" \| "append"; text: string; } \| null` |  |
 | `systemPromptBase?` | `SystemPromptBase \| null` | `null` goes back to the daemon default. |
 | `labels?` | `Record<string, string \| null>` | Merges into the agent's labels; a `null` value deletes the key. |
+| `mcpServers?` | `Record<string, McpServerSpec> \| null` | Replaces every declared MCP server (`CreateAgentInput.mcpServers`); `null` or `{}` removes them. The same servers again change nothing (also mid-turn). Different ones reopen the session: while a turn runs or waits for approval that is a conflict (HTTP 409), and nothing else in the update applies either. Servers connect when the session opens and close when it closes. |
 
 #### `ImageAttachment`
 
@@ -899,7 +930,7 @@ A typed HTTP + SSE client for the daemon's API, without dependencies (Node 24+, 
 
 Sections: [Classes](#classes) · [Functions and constants](#functions-and-constants) · [Types](#types)
 
-Re-exported, documented in [`pimon/sdk`](#pimonsdk): `AgentEvent`, `AgentInfo`, `BusEvent`, `CreateAgentInput`, `DaemonNodeInfo`, `JsonValue`, `ModelInfo`, `PeerInfo`, `PermissionRequest`, `PermissionResponse`, `RemoteCreateAgentInput`, `Schedule`, `ScheduleInput`, `SendOptions`, `TimelineEntry`, `UpdateAgentInput`.
+Re-exported, documented in [`pimon/sdk`](#pimonsdk): `AgentEvent`, `AgentInfo`, `BusEvent`, `CreateAgentInput`, `DaemonNodeInfo`, `JsonValue`, `McpHttpServerSpec`, `McpServerSpec`, `McpStdioServerSpec`, `ModelInfo`, `PeerInfo`, `PermissionRequest`, `PermissionResponse`, `RemoteCreateAgentInput`, `Schedule`, `ScheduleInput`, `SendOptions`, `TimelineEntry`, `UpdateAgentInput`.
 
 ### Classes
 

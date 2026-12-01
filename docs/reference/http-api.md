@@ -15,6 +15,7 @@ The daemon serves a JSON API on `http://127.0.0.1:18720` by default. The CLI and
 | `400` | Malformed JSON, schema mismatch, invalid topic pattern or query parameter |
 | `401` | Missing or wrong bearer token |
 | `404` | Unknown route, agent, peer, plugin, RPC or permission request |
+| `409` | `PATCH /agents/<id>` changing `mcpServers` while a turn runs or waits for approval (nothing in that PATCH applies) |
 | `413` | Body too large |
 | `503` | `{"error":"starting"}` until startup recovery finishes |
 | `500` | Unexpected error |
@@ -35,9 +36,9 @@ Errors are `{"error": "<message>"}`.
 | Method & path | Body / query | Description |
 |---|---|---|
 | `GET /agents` | `?all=1` | Agents, most recently updated first; `all=1` includes archived. |
-| `POST /agents` | `CreateAgentInput` | Create. `model` is required; also `cwd`, `workspaceId`, `parentId`, `title`, `background`, `prompt`, `metadata`, `labels`, `modeId`, `thinkingLevel`, `systemPrompt`, `systemPromptBase`, `compaction`, `gateReads`, `disabledTools`, `skillPaths`, `options`. |
+| `POST /agents` | `CreateAgentInput` | Create. `model` is required; also `cwd`, `workspaceId`, `parentId`, `title`, `background`, `prompt`, `metadata`, `labels`, `modeId`, `thinkingLevel`, `systemPrompt`, `systemPromptBase`, `compaction`, `gateReads`, `disabledTools`, `skillPaths`, `mcpServers`, `options`. `mcpServers` (HTTP `{url, headers?}` or `{type:"stdio", command, args?, env?}` by name) stays in daemon memory only: never saved or returned; values with `$` or a leading `!` are a `400`; a stdio server inherits the daemon's environment plus `env`. |
 | `GET /agents/<id>` | | Info plus `session` and `timeline`. |
-| `PATCH /agents/<id>` | `UpdateAgentInput` | Change model, mode, thinking level, cwd, title, labels, `systemPromptBase` (`null`: back to the daemon default), etc. |
+| `PATCH /agents/<id>` | `UpdateAgentInput` | Change model, mode, thinking level, cwd, title, labels, `systemPromptBase` (`null`: back to the daemon default), `mcpServers` (replaces all; `null`/`{}` removes; the same servers are a no-op; a change reopens the session, `409` mid-turn with no field of the PATCH applied), etc. |
 | `DELETE /agents/<id>` | | Delete for good. Idempotent: `{"deleted": false}` if already gone. |
 | `GET /agents/<id>/timeline` | | Entries of the latest turn. |
 | `GET /agents/<id>/messages` | | Full conversation messages. |
